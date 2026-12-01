@@ -154,10 +154,6 @@ fn parse_template(literal: &LitStr) -> syn::Result<Vec<Part>> {
     let mut parts = Vec::new();
     let mut chunk = String::new();
     let mut state = State::Sql;
-    // Whether the current line has `--` or `#`, which some database reads as a comment to the
-    // end of the line. PostgreSQL's `#>` and `#-` operators count, because MySQL reads them as
-    // comments.
-    let mut comment_on_line = false;
     let mut offset = 0;
     while offset < text.len() {
         let remaining = &text[offset..];
@@ -194,14 +190,8 @@ fn parse_template(literal: &LitStr) -> syn::Result<Vec<Part>> {
         }
 
         let mut consumed = ch.len_utf8();
-        if ch == '\n' {
-            comment_on_line = false;
-        }
         match &mut state {
             State::Sql => {
-                if remaining.starts_with("--") || ch == '#' {
-                    comment_on_line = true;
-                }
                 if remaining.starts_with("--") || is_hash_comment(remaining) {
                     state = State::LineComment;
                 } else if remaining.starts_with("/*") {
@@ -272,8 +262,15 @@ fn parse_template(literal: &LitStr) -> syn::Result<Vec<Part>> {
         return Err(syn::Error::new(literal.span(), "unclosed SQL quote or comment"));
     }
     // The query builder writes more SQL after a `db::raw!` fragment on the same line, such as a
-    // closing parenthesis or an `order by`, which a trailing comment would swallow.
-    if comment_on_line {
+    // closing parenthesis or an `order by`, which a trailing comment would swallow. Each database
+    // reads comments its own way (MySQL reads PostgreSQL's `#>` and `#-` as one, so a quote after
+    // them opens nothing), so check the last line's text, not this parser's state. A newline is
+    // whitespace wherever the check is wrong.
+    if text
+        .rsplit('\n')
+        .next()
+        .is_some_and(|line| line.contains("--") || line.contains('#'))
+    {
         chunk.push('\n');
     }
     parts.push(Part::Sql(chunk));
@@ -425,11 +422,28 @@ mod tests {
             ("a = 1 -- note\n and b = 2", "a = 1 -- note\n and b = 2"),
             ("data #> {path}\n and b = 2", "data #> \n and b = 2"),
             ("a = 1", "a = 1"),
-            ("a = '-- not a comment'", "a = '-- not a comment'"),
-            ("a = '# not a comment'", "a = '# not a comment'"),
-            ("a = 1 /* -- inside a block */", "a = 1 /* -- inside a block */"),
+            ("a = '-- not a comment'", "a = '-- not a comment'\n"),
+            ("a = '# not a comment'", "a = '# not a comment'\n"),
+            ("a = 1 /* -- inside a block */", "a = 1 /* -- inside a block */\n"),
         ] {
             assert_eq!(sql(template), expected, "{template:?}");
         }
+    }
+
+    #[test]
+    fn templates_end_a_mysql_comment_that_holds_an_apostrophe_with_a_newline() {
+        let sql = parse_template(&LitStr::new(
+            "status = 'paid' #> don't sort\n-- that's intentional",
+            Span::call_site(),
+        ))
+        .unwrap()
+        .into_iter()
+        .filter_map(|part| match part {
+            Part::Sql(text) => Some(text),
+            _ => None,
+        })
+        .collect::<String>();
+
+        assert!(sql.ends_with('\n'), "{sql:?}");
     }
 }
