@@ -66,6 +66,43 @@ async fn a_locked_aggregate_counts_grouped_and_distinct_rows(app: Application) -
     .await
 }
 
+/// A comment at the end of a `db::raw!` fragment ends there, so the grouping, ordering, and limit
+/// the builder writes after it still apply. MySQL also reads `#`, and PostgreSQL's `#>`, as one.
+async fn raw_fragments_with_trailing_comments_keep_the_rest_of_the_query(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        orders().await?;
+        let mysql = matches!(
+            db::default_connection()?.driver(),
+            db::Driver::MySql | db::Driver::MariaDb
+        );
+        let mut comments = vec![db::raw!("status = 'paid' -- note")];
+        if mysql {
+            comments.extend([db::raw!("status = 'paid' # note"), db::raw!("status = 'paid' #> note")]);
+        }
+
+        for comment in comments {
+            let ids: Vec<i64> = db::table("orders")
+                .filter(comment.clone())
+                .order_by(col("id").desc())
+                .limit(2)
+                .pluck("id")
+                .await?;
+            assert_eq!(ids, [4, 2], "{comment:?}");
+
+            let ids: Vec<i64> = db::table("orders")
+                .filter(comment)
+                .filter(col("customer_id").eq(1))
+                .order_by(col("id").desc())
+                .pluck("id")
+                .await?;
+            assert_eq!(ids, [2, 1]);
+        }
+
+        Ok(())
+    })
+    .await
+}
+
 /// PostgreSQL and SQLite let an upsert's update read the table through its alias, as Laravel
 /// Classic does. MySQL has no alias on an insert's table.
 async fn upserts_read_the_tables_alias(app: Application) -> laravel::Result<()> {
@@ -111,4 +148,5 @@ async fn upserts_read_the_tables_alias(app: Application) -> laravel::Result<()> 
 on_each_database! {
     a_locked_aggregate_counts_grouped_and_distinct_rows => "laravel_writes_locked_aggregate",
     upserts_read_the_tables_alias => "laravel_writes_upsert_alias",
+    raw_fragments_with_trailing_comments_keep_the_rest_of_the_query => "laravel_writes_raw_comments",
 }

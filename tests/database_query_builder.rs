@@ -456,6 +456,42 @@ fn raw_fragments_number_postgres_placeholders_in_order() {
 }
 
 #[test]
+fn raw_fragments_end_trailing_line_comments_before_the_rest_of_the_query() {
+    assert_sql(
+        &sqlite()
+            .table("items")
+            .filter(db::raw!("1 = 1 -- note"))
+            .filter(col("id").gt(3))
+            .order_by(col("id").desc())
+            .limit(2),
+        "select * from `items` where (1 = 1 -- note\n) and `id` > ? order by `id` desc limit 2",
+        &[value(3)],
+    );
+    assert_sql(
+        &sqlite()
+            .table("items")
+            .select([db::raw!("count(*) -- note").alias("total")]),
+        "select count(*) -- note\n as `total` from `items`",
+        &[],
+    );
+}
+
+#[cfg(feature = "database-mysql")]
+#[test]
+fn raw_fragments_end_postgres_hash_operators_that_mysql_reads_as_comments() {
+    assert_sql(
+        &mysql()
+            .table("items")
+            .filter(db::raw!("1 = 1 #> note"))
+            .filter(col("id").gt(3))
+            .order_by(col("id").desc())
+            .limit(2),
+        "select * from `items` where (1 = 1 #> note\n) and `id` > ? order by `id` desc limit 2",
+        &[value(3)],
+    );
+}
+
+#[test]
 fn offsets_without_limits_and_pages_compile_for_sqlite() {
     assert_sql(
         &sqlite().table("users").offset(5),
