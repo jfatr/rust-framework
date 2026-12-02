@@ -14,6 +14,7 @@ use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 use crate::config::database::{ConnectionConfig, Endpoint, Host as EndpointHost, Source, TransactionMode};
 use crate::{Error, Result};
 
+use super::backend::transaction_mode;
 use super::routing::RoutingState;
 use super::{Backend, Driver, Entry};
 
@@ -614,9 +615,39 @@ fn lazy_pools<DB: Backend>(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mo
             "database `max_connections` must be greater than zero",
         ));
     }
-    if config.transaction_mode != TransactionMode::Deferred && !matches!(DB::DRIVER, Driver::Sqlite) {
+    // The configuration, not this group's targets, which a test's own database replaces...
+    let urls = [&config.write, &config.read]
+        .into_iter()
+        .flatten()
+        .flat_map(|endpoint| &endpoint.hosts)
+        .filter_map(|host| match host {
+            EndpointHost::Url(url) => Some(Source::Url(url.clone())),
+            EndpointHost::Address(_) => None,
+        });
+    if !matches!(DB::DRIVER, Driver::Sqlite) {
+        for source in std::iter::once(config.source.clone()).chain(urls) {
+            if transaction_mode(&source, config.transaction_mode)? != TransactionMode::Deferred {
+                return Err(crate::error::fail(format!(
+                    "database `transaction_mode` for `{}` must be deferred: only SQLite begins transactions in other modes",
+                    entry.name
+                )));
+            }
+        }
+    }
+    // A transaction begins in the mode of the writer's first source, whichever writer it runs on, so
+    // every write host must agree. An address keeps the connection's own source and its options.
+    let modes = config
+        .write
+        .iter()
+        .flat_map(|write| &write.hosts)
+        .map(|host| match host {
+            EndpointHost::Url(url) => transaction_mode(&Source::Url(url.clone()), config.transaction_mode),
+            EndpointHost::Address(_) => transaction_mode(&config.source, config.transaction_mode),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if modes.windows(2).any(|pair| pair[0] != pair[1]) {
         return Err(crate::error::fail(format!(
-            "database `transaction_mode` for `{}` must be deferred: only SQLite begins transactions in other modes",
+            "database `transaction_mode` for `{}` differs between its write hosts: give each the same mode",
             entry.name
         )));
     }

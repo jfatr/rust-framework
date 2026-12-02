@@ -875,7 +875,11 @@ impl<DB: Backend> Locked<DB> {
             span.clone(),
         )
         .await
-        .map_err(Error::from);
+        .map_err(|error| match command {
+            // Only a begin in the immediate or exclusive mode waits for SQLite's write lock...
+            Lifecycle::Begin => super::query::explain_busy::<DB>(error.into(), super::query::Waiting::Begin),
+            Lifecycle::Commit | Lifecycle::Rollback => Error::from(error),
+        });
         let elapsed = started.elapsed();
         if let Err(error) = &result {
             crate::foundation::telemetry::fail(&span, error);

@@ -276,7 +276,213 @@ async fn sqlite_transaction_mode_comes_from_the_url_or_the_configuration() -> la
             .await
             .unwrap_err();
         assert!(error.to_string().contains("`transaction_mode`"), "{error}");
+        // Also when the option comes in a PostgreSQL URL, which SQLx would otherwise ignore...
+        let error = manager()
+            .connect(ConnectionConfig::new(
+                "postgres://app@127.0.0.1/app?transaction_mode=immediate",
+            ))?
+            .query("SELECT 1")
+            .scalar::<i64>()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("`transaction_mode`"), "{error}");
     }
+    Ok(())
+}
+
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+async fn non_sqlite_write_host_transaction_mode_fails_the_first_query_on_a_replica() -> laravel::Result<()> {
+    // The replica refuses connections, so a query that reached it would fail for that reason instead.
+    let config = ConnectionConfig::new("postgres://app@127.0.0.1:1/app")
+        .write(Endpoint {
+            hosts: vec![Host::Url(
+                "postgres://app@127.0.0.1:1/app?transaction_mode=immediate".into(),
+            )],
+        })
+        .read(Endpoint {
+            hosts: vec![Host::Url("postgres://app@127.0.0.1:1/app".into())],
+        });
+
+    let connection = manager().connect(config)?;
+
+    // In a request, a read goes to the replica...
+    let app = laravel::Application::configure().create();
+    let error = app
+        .scope(async || connection.query("SELECT 1").scalar::<i64>().await)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("`transaction_mode`"), "{error}");
+
+    // A replica's URL counts too, even for a write that goes to the writer...
+    let connection = manager().connect(ConnectionConfig::new("postgres://app@127.0.0.1:1/app").read(Endpoint {
+        hosts: vec![Host::Url(
+            "postgres://app@127.0.0.1:1/app?transaction_mode=immediate".into(),
+        )],
+    }))?;
+    let error = connection
+        .query("UPDATE counters SET value = 1")
+        .update()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("`transaction_mode`"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_write_hosts_must_begin_transactions_in_the_same_mode() -> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let url = wal_counter(directory.path()).await?;
+    let config = ConnectionConfig::new(url("")).write(Endpoint {
+        hosts: vec![
+            Host::Url(url("&transaction_mode=immediate")),
+            Host::Url(url("&transaction_mode=deferred")),
+        ],
+    });
+
+    let error = manager()
+        .connect(config)?
+        .query("SELECT 1")
+        .scalar::<i64>()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("differs between its write hosts"), "{error}");
+    let same = ConnectionConfig::new(url("")).write(Endpoint {
+        hosts: vec![
+            Host::Url(url("&transaction_mode=immediate")),
+            Host::Url(url("&transaction_mode=IMMEDIATE")),
+        ],
+    });
+    manager().connect(same)?.begin().await?.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_begin_that_waits_past_the_busy_timeout_explains_the_lock() -> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let url = wal_counter(directory.path()).await?;
+    let first = manager().connect(ConnectionConfig::new(url("&transaction_mode=immediate")))?;
+    let second = manager().connect(ConnectionConfig::new(url(
+        "&busy_timeout=50&transaction_mode=immediate",
+    )))?;
+
+    let tx = first.begin().await?;
+    let Err(error) = second.begin().await else {
+        panic!("the write lock is taken");
+    };
+    assert!(
+        error.to_string().contains("so this transaction couldn't begin"),
+        "{error}"
+    );
+    // The first transaction hasn't written: it holds the lock from its start...
+    assert!(
+        error
+            .to_string()
+            .contains("from its start in the `immediate` or `exclusive` transaction mode"),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("other connections' writes"), "{error}");
+
+    tx.commit().await?;
+
+    // A pooled write beside a transaction that hasn't written still waits for it in this mode...
+    let own = second.begin().await?;
+    let error = second
+        .query("UPDATE counters SET value = value WHERE id = 1")
+        .update()
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("from its start in the `immediate` or `exclusive` transaction mode"),
+        "{error}"
+    );
+    own.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_exclusive_begin_blocked_by_an_open_read_does_not_blame_a_write() -> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("app.sqlite");
+    let url = |options: &str| format!("sqlite://{}?mode=rwc&journal_mode=delete{options}", path.display());
+    let reader = manager().connect(ConnectionConfig::new(url("")))?;
+    reader
+        .query("CREATE TABLE counters (id INTEGER PRIMARY KEY, value INTEGER NOT NULL)")
+        .statement()
+        .await?;
+    reader.query("INSERT INTO counters VALUES (1, 0)").insert().await?;
+    let exclusive = manager().connect(ConnectionConfig::new(url(
+        "&busy_timeout=50&transaction_mode=exclusive",
+    )))?;
+
+    // A transaction that has only read keeps its shared lock outside the WAL mode...
+    let mut tx = reader.begin().await?;
+    tx.query("SELECT value FROM counters WHERE id = 1")
+        .scalar::<i64>()
+        .await?;
+    let Err(error) = exclusive.begin().await else {
+        panic!("the open read blocks the exclusive lock");
+    };
+    assert!(
+        error.to_string().contains("so this transaction couldn't begin"),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("another connection's write"), "{error}");
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_busy_errors_outside_wal_name_reads_as_lock_holders() -> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("app.sqlite");
+    let url = |options: &str| format!("sqlite://{}?mode=rwc&journal_mode=delete{options}", path.display());
+    let reader = manager().connect(ConnectionConfig::new(url("")))?;
+    reader
+        .query("CREATE TABLE counters (id INTEGER PRIMARY KEY, value INTEGER NOT NULL)")
+        .statement()
+        .await?;
+    reader.query("INSERT INTO counters VALUES (1, 0)").insert().await?;
+    let writer = manager().connect(ConnectionConfig::new(url("&busy_timeout=50")))?;
+
+    // A deferred transaction that has only read holds up another connection's write...
+    let mut tx = reader.begin().await?;
+    tx.query("SELECT value FROM counters WHERE id = 1")
+        .scalar::<i64>()
+        .await?;
+    let error = writer
+        .query("UPDATE counters SET value = 1 WHERE id = 1")
+        .update()
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("outside the `wal` journal mode, from its first read"),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("another connection's write"), "{error}");
+    tx.rollback().await?;
+
+    // ...and an exclusive transaction holds up another transaction's read.
+    let exclusive = manager().connect(ConnectionConfig::new(url("&transaction_mode=exclusive")))?;
+    let held = exclusive.begin().await?;
+    let mut tx = writer.begin().await?;
+    let error = tx
+        .query("SELECT value FROM counters WHERE id = 1")
+        .scalar::<i64>()
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("so this transaction's statement couldn't run"),
+        "{error}"
+    );
+    tx.rollback().await?;
+    held.rollback().await?;
     Ok(())
 }
 

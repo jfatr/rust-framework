@@ -107,7 +107,7 @@ let connection = ConnectionConfig::new("sqlite://storage/app/database.sqlite?mod
     .transaction_mode(TransactionMode::Immediate);
 ```
 
-Only SQLite supports transaction modes. On other databases, a connection whose mode isn't `TransactionMode::Deferred` returns an error from its first query.
+If the connection has [several write hosts](#read-and-write-connections), each must use the same mode, or the connection returns an error from its first query. Only SQLite supports transaction modes. On other databases, a connection whose mode isn't `TransactionMode::Deferred`, whether set by the method or by its URL, returns an error from its first query.
 
 <a name="defining-more-connections"></a>
 ### Defining more connections
