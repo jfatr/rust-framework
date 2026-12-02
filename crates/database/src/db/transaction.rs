@@ -840,13 +840,24 @@ impl<DB: Backend> Locked<DB> {
     /// Begin, commit or roll back the innermost level, as a statement of its own: it has a span, and
     /// the returned details reach query listeners once the caller lets go of the lock.
     async fn lifecycle(&mut self, command: Lifecycle, entry: &Entry) -> Result<QueryInfo> {
+        // A root transaction may begin in the connection's transaction mode. SQLx refuses a custom
+        // statement inside a transaction, such as a test's pinned one, where a savepoint begins instead...
+        let open: &DB::Connection = &self.physical.connection;
+        let custom = match command {
+            Lifecycle::Begin if DB::TransactionManager::get_transaction_depth(open) == 0 => {
+                entry.begin_sql::<DB>()?.map(sqlx::SqlStr::from_static)
+            }
+            _ => None,
+        };
         // An interrupted command leaves the whole physical transaction's state uncertain...
         self.physical.state = State::Uncertain(Uncertainty::Lifecycle);
         let driver = entry.driver::<DB>();
         // The statement SQLx sends, which is a savepoint's below the root level...
         let depth = self.physical.depth;
         let sql = match command {
-            Lifecycle::Begin => sqlx_core::transaction::begin_ansi_transaction_sql(depth),
+            Lifecycle::Begin => custom
+                .clone()
+                .unwrap_or_else(|| sqlx_core::transaction::begin_ansi_transaction_sql(depth)),
             Lifecycle::Commit => sqlx_core::transaction::commit_ansi_transaction_sql(depth),
             Lifecycle::Rollback => sqlx_core::transaction::rollback_ansi_transaction_sql(depth),
         };
@@ -856,7 +867,7 @@ impl<DB: Backend> Locked<DB> {
         let result = tracing::Instrument::instrument(
             async {
                 match command {
-                    Lifecycle::Begin => DB::TransactionManager::begin(connection, None).await,
+                    Lifecycle::Begin => DB::TransactionManager::begin(connection, custom).await,
                     Lifecycle::Commit => DB::TransactionManager::commit(connection).await,
                     Lifecycle::Rollback => DB::TransactionManager::rollback(connection).await,
                 }

@@ -11,7 +11,7 @@ use sqlx::{ConnectOptions as _, Connection as _, Pool, SqlStr};
 use sqlx_core::transaction::TransactionManager;
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 
-use crate::config::database::{ConnectionConfig, Endpoint, Host as EndpointHost, Source};
+use crate::config::database::{ConnectionConfig, Endpoint, Host as EndpointHost, Source, TransactionMode};
 use crate::{Error, Result};
 
 use super::routing::RoutingState;
@@ -613,6 +613,12 @@ fn lazy_pools<DB: Backend>(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mo
         return Err(crate::error::fail(
             "database `max_connections` must be greater than zero",
         ));
+    }
+    if config.transaction_mode != TransactionMode::Deferred && !matches!(DB::DRIVER, Driver::Sqlite) {
+        return Err(crate::error::fail(format!(
+            "database `transaction_mode` for `{}` must be deferred: only SQLite begins transactions in other modes",
+            entry.name
+        )));
     }
     if config.time_precision > 6 {
         return Err(crate::error::fail(format!(
