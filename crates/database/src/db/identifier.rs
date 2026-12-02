@@ -1,5 +1,12 @@
 use super::Driver;
 
+/// The 64-bit FNV-1a hash, stable across releases, for names that must fit an identifier's length.
+pub(crate) fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> u64 {
+    bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
 /// Quote an identifier for `driver`, including a schema-qualified one such as `analytics.events`.
 /// Check it with [`is_identifier_path`] first.
 pub fn quote(driver: Driver, identifier: &str) -> String {

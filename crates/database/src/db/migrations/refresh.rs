@@ -27,6 +27,7 @@ use super::schema_dump::{SchemaDumps, SchemaFile};
 use super::{Migrations, Migrator};
 use crate::Result;
 use crate::config::database::Source;
+use crate::db::identifier::fnv1a;
 use crate::db::pools::Mode;
 use crate::db::seeders::{self, __Seeder};
 use crate::db::{AnyConnection, Backend, DatabaseManager, Entry};
@@ -192,13 +193,6 @@ async fn run_seed(seed: Option<&__Seeder>) -> Result<BTreeSet<String>> {
         Some(seed) => seeders::run((seed.run)(), BTreeSet::new(), None).await,
         None => Ok(BTreeSet::new()),
     }
-}
-
-/// The 64-bit FNV-1a hash.
-fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> u64 {
-    bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    })
 }
 
 /// Claim the slot in the test's transaction: read which seeders seeded it, then delete its

@@ -334,13 +334,23 @@ fn enumeration_checks_are_named_after_their_column_on_postgres() {
             r#"create table "tickets" ("status" varchar(255) constraint "status_enum" check ("status" in (E'open', E'closed')) not null)"#
         ]
     );
+    let changed = sql(&postgres().schema().alter("tickets", |table| {
+        table.enumeration("status", ["open", "closed", "archived"]).change();
+        table.string("title").change();
+    }));
+    // A change into an enumeration first drops the check an older enumeration has, found by what it
+    // is, then changes the column, in one statement.
+    let enumeration = &changed[0];
+    assert!(enumeration.starts_with("do $body$ declare legacy record; begin if not exists (select from pg_constraint where conrelid = E'\"tickets\"'::regclass and conname = E'status_enum' and contype = 'c') then for legacy in "), "{enumeration}");
+    assert!(
+        enumeration.contains(" and attname = E'status')] and pg_get_constraintdef(oid) ~ E'^CHECK "),
+        "{enumeration}"
+    );
+    assert!(enumeration.ends_with(r#"end if; alter table "tickets" drop constraint if exists "status_enum", alter column "status" type varchar(255), alter column "status" set not null, alter column "status" drop default, add constraint "status_enum" check ("status" in (E'open', E'closed', E'archived')); end $body$"#), "{enumeration}");
+    assert!(!enumeration.contains("tickets_status_check"), "{enumeration}");
     assert_eq!(
-        sql(&postgres().schema().alter("tickets", |table| {
-            table.enumeration("status", ["open", "closed", "archived"]).change();
-            table.string("title").change();
-        })),
+        changed[1..],
         [
-            r#"alter table "tickets" drop constraint if exists "status_enum", drop constraint if exists "tickets_status_check", alter column "status" type varchar(255), alter column "status" set not null, alter column "status" drop default, add constraint "status_enum" check ("status" in (E'open', E'closed', E'archived'))"#,
             r#"alter table "tickets" drop constraint if exists "title_enum", alter column "title" type varchar(255), alter column "title" set not null, alter column "title" drop default"#,
             r#"comment on column "tickets"."status" is null"#,
             r#"comment on column "tickets"."title" is null"#,
@@ -355,6 +365,29 @@ fn enumeration_checks_are_named_after_their_column_on_postgres() {
             r#"do $body$ begin if exists (select from pg_constraint where conrelid = E'"billing"."tickets"'::regclass and conname = E'status_enum' and contype = 'c') then alter table "billing"."tickets" rename constraint "status_enum" to "state_enum"; end if; end $body$"#,
         ]
     );
+}
+
+/// An enumeration whose `<column>_enum` passes PostgreSQL's 63 bytes gets a check name that fits,
+/// and two long columns that start alike get different ones.
+#[cfg(feature = "database-postgres")]
+#[test]
+fn long_enumeration_checks_fit_postgres_names() {
+    let first = "a".repeat(59);
+    let second = format!("{first}_enu");
+    let statements = sql(&postgres().schema().create("tickets", |table| {
+        table.enumeration(first.as_str(), ["x"]);
+        table.enumeration(second.as_str(), ["x"]);
+    }));
+    let names: Vec<&str> = statements[0]
+        .split(" constraint \"")
+        .skip(1)
+        .map(|rest| &rest[..rest.find('"').unwrap()])
+        .collect();
+    assert_eq!(names.len(), 2);
+    assert_ne!(names[0], names[1]);
+    for name in names {
+        assert!(name.len() <= 63 && name.ends_with("_enum"), "{name}");
+    }
 }
 
 /// PostgreSQL creates a serial column's sequence in its table's schema, not on the search path.
@@ -1585,4 +1618,227 @@ async fn column_values_round_trip_on_postgres() -> laravel::Result<()> {
 #[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable MySQL or MariaDB database"]
 async fn column_values_round_trip_on_mysql() -> laravel::Result<()> {
     column_values_round_trip(connect(&crate::support::mysql_or_mariadb_url().await?)).await
+}
+
+/// An enumeration created before its check had a name, on a table and column whose names are too
+/// long together for PostgreSQL's 63 bytes, takes its new values after `change`.
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn changing_a_long_named_legacy_enumeration_replaces_its_check_on_postgres() -> laravel::Result<()> {
+    let db = connect(&std::env::var("LARAVEL_TEST_POSTGRES_URL")?);
+    let table = "sb_legacy_subscription_notification_deliveries";
+    db.schema().drop_if_exists(table).await?;
+    // The check PostgreSQL names itself, as an enumeration created before `<column>_enum` has.
+    db.query(
+        "create table sb_legacy_subscription_notification_deliveries (id bigserial primary key, \
+         delivery_channel_status varchar(255) check (delivery_channel_status in ('queued', 'sent')) not null)",
+    )
+    .statement()
+    .await?;
+    db.schema()
+        .alter(table, |table| {
+            table
+                .enumeration("delivery_channel_status", ["queued", "sent", "bounced"])
+                .change();
+        })
+        .await?;
+    let inserted = db
+        .table(table)
+        .insert(values! { delivery_channel_status: "bounced" })
+        .await;
+    db.schema().drop(table).await?;
+    inserted?;
+    Ok(())
+}
+
+/// Two enumerations whose long names share their first 59 bytes get checks with distinct names.
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn enumerations_with_a_long_common_prefix_create_on_postgres() -> laravel::Result<()> {
+    let db = connect(&std::env::var("LARAVEL_TEST_POSTGRES_URL")?);
+    db.schema().drop_if_exists("sb_long_enumerations").await?;
+    let first = "a".repeat(59);
+    let second = format!("{first}_enu");
+    db.schema()
+        .create("sb_long_enumerations", |table| {
+            table.enumeration(first.as_str(), ["x", "y"]);
+            table.enumeration(second.as_str(), ["x", "y"]);
+        })
+        .await?;
+    db.schema().drop("sb_long_enumerations").await?;
+    Ok(())
+}
+
+/// Changing an enumeration keeps a check you named `<table>_<column>_check`, as the guide names them.
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn changing_an_enumeration_keeps_your_check_on_its_column_on_postgres() -> laravel::Result<()> {
+    let db = connect(&std::env::var("LARAVEL_TEST_POSTGRES_URL")?);
+    db.schema().drop_if_exists("sb_guarded_tickets").await?;
+    db.schema()
+        .create("sb_guarded_tickets", |table| {
+            table.id();
+            table.enumeration("status", ["open", "closed", "spam"]);
+            table.check("sb_guarded_tickets_status_check", col("status").ne("spam"));
+        })
+        .await?;
+    db.schema()
+        .alter("sb_guarded_tickets", |table| {
+            table
+                .enumeration("status", ["open", "closed", "spam", "archived"])
+                .change();
+        })
+        .await?;
+    let rejected = db
+        .table("sb_guarded_tickets")
+        .insert(values! { status: "spam" })
+        .await
+        .is_err();
+    db.schema().drop("sb_guarded_tickets").await?;
+    assert!(rejected, "the check you named still rejects spam");
+    Ok(())
+}
+
+/// Creates `table` with an enumeration `status` the way the builder did before its check had a
+/// name, runs `before` on it, changes `status` into an enumeration with `archived`, and inserts it
+/// into `renamed`, the table's name by then.
+#[cfg(feature = "database-postgres")]
+async fn change_legacy_enumeration(table: &str, renamed: &str, before: &[String], column: &str) -> laravel::Result<()> {
+    let db = connect(&std::env::var("LARAVEL_TEST_POSTGRES_URL")?);
+    db.schema().drop_if_exists(table).await?;
+    db.schema().drop_if_exists(renamed).await?;
+    db.query(db::sqlx::AssertSqlSafe(format!(
+        "create table {table} (id bigserial primary key, \
+         status varchar(255) check (status in ('open', 'closed')) not null)"
+    )))
+    .statement()
+    .await?;
+    for sql in before {
+        db.query(db::sqlx::AssertSqlSafe(sql.as_str())).statement().await?;
+    }
+    let changed = async {
+        db.schema()
+            .alter(renamed, |table| {
+                table.enumeration(column, ["open", "closed", "archived"]).change();
+            })
+            .await?;
+        db.query(db::sqlx::AssertSqlSafe(format!(
+            "insert into {renamed} ({column}) values ('archived')"
+        )))
+        .statement()
+        .await
+    }
+    .await;
+    db.schema().drop(renamed).await?;
+    changed?;
+    Ok(())
+}
+
+/// An enumeration created before its check had a name takes its new values after `change`.
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn changing_a_legacy_enumeration_replaces_its_check_on_postgres() -> laravel::Result<()> {
+    change_legacy_enumeration("sb_legacy_tickets", "sb_legacy_tickets", &[], "status").await
+}
+
+/// The check of a legacy enumeration on a long table, which an earlier `change` named
+/// `<table>_<column>_check` past 63 bytes, and whose definition PostgreSQL read back when the
+/// column's type changed, is still replaced.
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn changing_a_legacy_enumeration_changed_before_replaces_its_check_on_postgres() -> laravel::Result<()> {
+    let table = "sb_legacy_subscription_notification_status_deliveries";
+    change_legacy_enumeration(
+        table,
+        table,
+        &[format!(
+            "alter table {table} drop constraint if exists \"{table}_status_check\", \
+             alter column status type varchar(255), \
+             add constraint \"{table}_status_check\" check (status in ('open', 'closed'))"
+        )],
+        "status",
+    )
+    .await
+}
+
+/// A legacy enumeration's check keeps its old table's name after the table is renamed, and is still
+/// replaced.
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn changing_a_legacy_enumeration_after_a_table_rename_replaces_its_check_on_postgres() -> laravel::Result<()> {
+    change_legacy_enumeration(
+        "sb_legacy_old_tickets",
+        "sb_legacy_new_tickets",
+        &["alter table sb_legacy_old_tickets rename to sb_legacy_new_tickets".to_owned()],
+        "status",
+    )
+    .await
+}
+
+/// A legacy enumeration's check keeps its old column's name after the column is renamed, and is
+/// still replaced.
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn changing_a_legacy_enumeration_after_a_column_rename_replaces_its_check_on_postgres() -> laravel::Result<()> {
+    change_legacy_enumeration(
+        "sb_legacy_renamed_tickets",
+        "sb_legacy_renamed_tickets",
+        &["alter table sb_legacy_renamed_tickets rename column status to state".to_owned()],
+        "state",
+    )
+    .await
+}
+
+/// A column that becomes an enumeration keeps the checks of yours that do more than compare it with
+/// literals, whatever their names.
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn changing_a_column_into_an_enumeration_keeps_your_checks_on_postgres() -> laravel::Result<()> {
+    let db = connect(&std::env::var("LARAVEL_TEST_POSTGRES_URL")?);
+    db.schema().drop_if_exists("sb_plain_tickets").await?;
+    db.schema()
+        .create("sb_plain_tickets", |table| {
+            table.id();
+            table.string("status");
+            table.check("sb_plain_tickets_status_check", col("status").ne("spam"));
+            table.check(
+                "sb_plain_tickets_status_listed",
+                col("status").is_null() | col("status").is_in(["open", "spam", "closed"]),
+            );
+        })
+        .await?;
+    db.schema()
+        .alter("sb_plain_tickets", |table| {
+            table
+                .enumeration("status", ["open", "spam", "closed", "archived"])
+                .change();
+        })
+        .await?;
+    let checks = db
+        .query(
+            "select string_agg(conname::text, ',' order by conname) from pg_constraint \
+             where conrelid = 'sb_plain_tickets'::regclass and contype = 'c'",
+        )
+        .scalar::<String>()
+        .await?;
+    let spam = db
+        .table("sb_plain_tickets")
+        .insert(values! { status: "spam" })
+        .await
+        .is_err();
+    db.schema().drop("sb_plain_tickets").await?;
+    assert_eq!(
+        checks.as_deref(),
+        Some("sb_plain_tickets_status_check,sb_plain_tickets_status_listed,status_enum")
+    );
+    assert!(spam, "your check still rejects spam");
+    Ok(())
 }

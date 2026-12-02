@@ -14,7 +14,7 @@ use super::blueprint::{IndexKind, IntegerSize, Lock, Position, TextSize, Type, i
 use super::sqlite::{Rebuild, Task};
 use crate::Result;
 use crate::db::builder::{Fragment, Parameters, render, search_language, sql_name};
-use crate::db::identifier::{TableName, push_quoted};
+use crate::db::identifier::{TableName, fnv1a, push_quoted};
 use crate::db::literal::escape;
 use crate::db::{Condition, Driver, Expr, Literal, Value};
 
@@ -401,11 +401,6 @@ impl Ddl {
                 // table rename, and `rename_column` renames it with its column.
                 let check = self.quote(&enum_check(&column.name));
                 let mut clauses = vec![format!("drop constraint if exists {check}")];
-                if let Type::Enum(_) = column.kind {
-                    // An enumeration created before its check had a name has the one PostgreSQL made up.
-                    let generated = self.quote(&format!("{}_{}_check", blueprint.table.name, column.name));
-                    clauses.push(format!("drop constraint if exists {generated}"));
-                }
                 let mut alter_type = format!("alter column {name} type {}", self.change_type(column)?);
                 if let Some(collation) = &column.collation {
                     let _ = write!(alter_type, " collate {}", self.quote(collation));
@@ -442,7 +437,12 @@ impl Ddl {
                         self.list(values)?
                     ));
                 }
-                self.sql(format!("alter table {table} {}", clauses.join(", ")));
+                let alter = format!("alter table {table} {}", clauses.join(", "));
+                if let Type::Enum(_) = column.kind {
+                    self.sql(self.replacing_legacy_enum_check(&table, &column.name, &alter)?);
+                } else {
+                    self.sql(alter);
+                }
                 // A serial column's sequence keeps the type it was created with, which caps the key.
                 if let Type::Integer {
                     size: IntegerSize::Big,
@@ -458,6 +458,31 @@ impl Ddl {
         }
 
         Ok(())
+    }
+
+    /// A `do` block that runs `alter`, the change of `column` into an enumeration, after dropping
+    /// the check of an enumeration created before its check had a name. PostgreSQL named that check
+    /// itself, and the name it holds changes with long names, restores, and renames, so the block
+    /// finds it by what it is: a check on the column alone that compares it with literals, on a
+    /// column without its `<column>_enum` check yet. One statement keeps the drop and the change
+    /// together.
+    fn replacing_legacy_enum_check(&self, table: &str, column: &str, alter: &str) -> Result<String> {
+        let relation = self.text(table)?;
+        let body = format!(
+            "declare legacy record; begin \
+             if not exists (select from pg_constraint where conrelid = {relation}::regclass and conname = {} \
+             and contype = 'c') then \
+             for legacy in select conname from pg_constraint where conrelid = {relation}::regclass \
+             and contype = 'c' and conkey = array[(select attnum from pg_attribute \
+             where attrelid = {relation}::regclass and attname = {})] \
+             and pg_get_constraintdef(oid) ~ {} loop \
+             execute format('alter table %s drop constraint %I', {relation}, legacy.conname); \
+             end loop; end if; {alter}; end",
+            self.text(&enum_check(column))?,
+            self.text(column)?,
+            self.text(&legacy_enum_check_pattern())?,
+        );
+        Ok(format!("do {}", dollar_quoted(&body)))
     }
 
     /// PostgreSQL's type for `alter column .. type`, where serial types don't exist.
@@ -1080,9 +1105,37 @@ fn sequence(driver: Driver, table: &TableName, column: &str) -> String {
 
 /// The name of the check that holds a PostgreSQL enumeration's values. It ends in `_enum`, not
 /// `_check`, so it can't be a check named the way the schema guide names your own.
+///
+/// PostgreSQL truncates names past 63 bytes, which would give two long columns that start alike
+/// the same check. A longer name keeps what fits of the column's, then a hash of all of it.
 fn enum_check(column: &str) -> String {
-    format!("{column}_enum")
+    let name = format!("{column}_enum");
+    if name.len() <= POSTGRES_NAME_BYTES {
+        return name;
+    }
+    let hash = format!("_{:016x}_enum", fnv1a(column.bytes()));
+    let mut kept = POSTGRES_NAME_BYTES - hash.len();
+    while !column.is_char_boundary(kept) {
+        kept -= 1;
+    }
+    format!("{}{hash}", &column[..kept])
 }
+
+/// A regular expression for the whole definition PostgreSQL shows of an enumeration's check from
+/// before the check had a name, `varchar(255) check (<column> in (...))`: the column, or the column
+/// cast to text, compared with a list of literals or with one, in each form PostgreSQL stores it
+/// after creating the check, changing the column's type, or restoring a dump. A check with anything
+/// else in it, such as `or`, `and`, or a function, doesn't match.
+fn legacy_enum_check_pattern() -> String {
+    let literal = "'([^']|'')*'";
+    let item = format!(r"({literal}::(character varying|text)|\({literal}::character varying\)::text)");
+    format!(
+        r"^CHECK \(\((\([^()]+\)::text|[^()]+) = (ANY \(\(?ARRAY\[{item}(, {item})*\](\)::text\[\])?\)|{literal}::text)\)\)$"
+    )
+}
+
+/// The most bytes PostgreSQL keeps of a name.
+const POSTGRES_NAME_BYTES: usize = 63;
 
 /// A `$tag$`-quoted string for a PostgreSQL function body, with a tag the body doesn't contain.
 fn dollar_quoted(body: &str) -> String {
