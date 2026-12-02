@@ -338,16 +338,17 @@ fn enumeration_checks_are_named_after_their_column_on_postgres() {
         table.enumeration("status", ["open", "closed", "archived"]).change();
         table.string("title").change();
     }));
-    // A change into an enumeration first drops the check an older enumeration has, found by what it
-    // is, then changes the column, in one statement.
+    // A change into an enumeration first drops the check an older enumeration has, by the name
+    // PostgreSQL gave it and on the column alone, then changes the column, in one statement.
     let enumeration = &changed[0];
-    assert!(enumeration.starts_with("do $body$ declare legacy record; begin if not exists (select from pg_constraint where conrelid = E'\"tickets\"'::regclass and conname = E'status_enum' and contype = 'c') then for legacy in "), "{enumeration}");
+    assert!(enumeration.starts_with("do $body$ declare legacy record; t text := E'tickets'; c text := E'status'; tb int := octet_length(t); cb int := octet_length(c); begin if not exists (select from pg_constraint where conrelid = E'\"tickets\"'::regclass and conname = E'status_enum' and contype = 'c') then while tb + cb > 56 loop "), "{enumeration}");
     assert!(
-        enumeration.contains(" and attname = E'status')] and pg_get_constraintdef(oid) ~ E'^CHECK "),
+        enumeration.contains(
+            " and contype = 'c' and conname in ((t || '_' || c || '_check')::name, E'tickets_status_check'::name) and conkey = array[(select attnum from pg_attribute where attrelid = E'\"tickets\"'::regclass and attname = E'status')] loop "
+        ),
         "{enumeration}"
     );
     assert!(enumeration.ends_with(r#"end if; alter table "tickets" drop constraint if exists "status_enum", alter column "status" type varchar(255), alter column "status" set not null, alter column "status" drop default, add constraint "status_enum" check ("status" in (E'open', E'closed', E'archived')); end $body$"#), "{enumeration}");
-    assert!(!enumeration.contains("tickets_status_check"), "{enumeration}");
     assert_eq!(
         changed[1..],
         [
@@ -365,6 +366,47 @@ fn enumeration_checks_are_named_after_their_column_on_postgres() {
             r#"do $body$ begin if exists (select from pg_constraint where conrelid = E'"billing"."tickets"'::regclass and conname = E'status_enum' and contype = 'c') then alter table "billing"."tickets" rename constraint "status_enum" to "state_enum"; end if; end $body$"#,
         ]
     );
+}
+
+/// Another database's URL on the same server keeps the query, slashes and all, without a `dbname`
+/// that PostgreSQL would take over the path.
+#[cfg(feature = "database-postgres")]
+#[test]
+fn database_urls_name_the_database_in_their_path() {
+    assert_eq!(
+        crate::support::database_url(
+            "postgres://postgres:secret@localhost:5432/laravel?host=/var/run/postgresql&dbname=laravel&sslmode=disable",
+            "copy",
+        ),
+        "postgres://postgres:secret@localhost:5432/copy?host=%2Fvar%2Frun%2Fpostgresql&sslmode=disable"
+    );
+    assert_eq!(
+        crate::support::database_url("postgres://postgres@127.0.0.1:5432/laravel", "copy"),
+        "postgres://postgres@127.0.0.1:5432/copy"
+    );
+}
+
+/// On a long table and column, the old check is looked for under the name PostgreSQL shortened
+/// itself and the one an earlier `change` wrote whole, which PostgreSQL cut at the end.
+#[cfg(feature = "database-postgres")]
+#[test]
+fn long_legacy_enumeration_checks_are_looked_for_under_both_names_on_postgres() {
+    let changed = sql(&postgres()
+        .schema()
+        .alter("sb_legacy_subscription_notification_deliveries", |table| {
+            table
+                .enumeration("delivery_channel_status", ["queued", "sent"])
+                .change();
+        }));
+    // PostgreSQL measures both names in its own encoding.
+    for part in [
+        "t text := E'sb_legacy_subscription_notification_deliveries'; c text := E'delivery_channel_status'; ",
+        "while tb + cb > 56 loop ",
+        " conname in ((t || '_' || c || '_check')::name, \
+         E'sb_legacy_subscription_notification_deliveries_delivery_channel_status_check'::name) ",
+    ] {
+        assert!(changed[0].contains(part), "{part} in {}", changed[0]);
+    }
 }
 
 /// An enumeration whose `<column>_enum` passes PostgreSQL's 63 bytes gets a check name that fits,
@@ -1766,38 +1808,8 @@ async fn changing_a_legacy_enumeration_changed_before_replaces_its_check_on_post
     .await
 }
 
-/// A legacy enumeration's check keeps its old table's name after the table is renamed, and is still
-/// replaced.
-#[cfg(feature = "database-postgres")]
-#[tokio::test]
-#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
-async fn changing_a_legacy_enumeration_after_a_table_rename_replaces_its_check_on_postgres() -> laravel::Result<()> {
-    change_legacy_enumeration(
-        "sb_legacy_old_tickets",
-        "sb_legacy_new_tickets",
-        &["alter table sb_legacy_old_tickets rename to sb_legacy_new_tickets".to_owned()],
-        "status",
-    )
-    .await
-}
-
-/// A legacy enumeration's check keeps its old column's name after the column is renamed, and is
-/// still replaced.
-#[cfg(feature = "database-postgres")]
-#[tokio::test]
-#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
-async fn changing_a_legacy_enumeration_after_a_column_rename_replaces_its_check_on_postgres() -> laravel::Result<()> {
-    change_legacy_enumeration(
-        "sb_legacy_renamed_tickets",
-        "sb_legacy_renamed_tickets",
-        &["alter table sb_legacy_renamed_tickets rename column status to state".to_owned()],
-        "state",
-    )
-    .await
-}
-
-/// A column that becomes an enumeration keeps the checks of yours that do more than compare it with
-/// literals, whatever their names.
+/// A column that becomes an enumeration keeps the checks of yours named other than PostgreSQL named
+/// an old enumeration's, whatever they test, and those on more than one column.
 #[cfg(feature = "database-postgres")]
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
@@ -1808,10 +1820,19 @@ async fn changing_a_column_into_an_enumeration_keeps_your_checks_on_postgres() -
         .create("sb_plain_tickets", |table| {
             table.id();
             table.string("status");
-            table.check("sb_plain_tickets_status_check", col("status").ne("spam"));
+            table.timestamp("closed_at").nullable();
             table.check(
                 "sb_plain_tickets_status_listed",
+                col("status").is_in(["open", "spam", "closed"]),
+            );
+            table.check(
+                "sb_plain_tickets_status_known",
                 col("status").is_null() | col("status").is_in(["open", "spam", "closed"]),
+            );
+            table.check("sb_plain_tickets_status_not_spam", col("status").ne("spam"));
+            table.check(
+                "sb_plain_tickets_status_check",
+                col("status").ne("closed") | col("closed_at").is_not_null(),
             );
         })
         .await?;
@@ -1837,8 +1858,107 @@ async fn changing_a_column_into_an_enumeration_keeps_your_checks_on_postgres() -
     db.schema().drop("sb_plain_tickets").await?;
     assert_eq!(
         checks.as_deref(),
-        Some("sb_plain_tickets_status_check,sb_plain_tickets_status_listed,status_enum")
+        Some(
+            "sb_plain_tickets_status_check,sb_plain_tickets_status_known,sb_plain_tickets_status_listed,\
+             sb_plain_tickets_status_not_spam,status_enum"
+        )
     );
     assert!(spam, "your check still rejects spam");
+    Ok(())
+}
+
+/// On a long table, the check an earlier `change` wrote for one enumeration, cut to 63 bytes, has
+/// the name another column's would have. Changing that other column keeps it.
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn changing_an_enumeration_keeps_another_columns_old_check_on_postgres() -> laravel::Result<()> {
+    let db = connect(&std::env::var("LARAVEL_TEST_POSTGRES_URL")?);
+    let table = "sb_retried_subscription_notification_deliveries";
+    db.schema().drop_if_exists(table).await?;
+    db.query(
+        "create table sb_retried_subscription_notification_deliveries (id bigserial primary key, \
+         delivery_status varchar(255) not null, delivery_status_reason varchar(255) not null)",
+    )
+    .statement()
+    .await?;
+    // The name the builder's `change` wrote before, which PostgreSQL cuts to
+    // `..._deliveries_delivery_status`, as it does `delivery_status_reason`'s.
+    db.query(
+        "alter table sb_retried_subscription_notification_deliveries add constraint \
+         \"sb_retried_subscription_notification_deliveries_delivery_status_check\" \
+         check (delivery_status in ('queued', 'sent'))",
+    )
+    .statement()
+    .await?;
+    db.schema()
+        .alter(table, |table| {
+            table
+                .enumeration("delivery_status_reason", ["none", "bounced"])
+                .change();
+        })
+        .await?;
+    let rejected = db
+        .table(table)
+        .insert(values! { delivery_status: "lost", delivery_status_reason: "none" })
+        .await
+        .is_err();
+    db.schema().drop(table).await?;
+    assert!(rejected, "delivery_status's check still rejects lost");
+    Ok(())
+}
+
+/// On a LATIN1 database, a legacy enumeration whose table and column names fit PostgreSQL's 63
+/// bytes there, though not in UTF-8, takes its new values after `change`.
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn changing_a_legacy_enumeration_replaces_its_check_on_a_latin1_postgres_database() -> laravel::Result<()> {
+    let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
+    let admin = connect(&url);
+    let database = "sb_latin1_enumerations";
+    admin
+        .query(db::sqlx::AssertSqlSafe(format!(
+            "drop database if exists {database} with (force)"
+        )))
+        .statement()
+        .await?;
+    admin
+        .query(db::sqlx::AssertSqlSafe(format!(
+            "create database {database} encoding 'LATIN1' template template0 lc_collate 'C' lc_ctype 'C'"
+        )))
+        .statement()
+        .await?;
+    let changed = async {
+        let db = connect(&crate::support::database_url(&url, database));
+        let table = "sb_latin1_notification_deliveries";
+        let column = "é".repeat(20);
+        db.query(db::sqlx::AssertSqlSafe(format!(
+            "create table {table} (id bigserial primary key, \
+             \"{column}\" varchar(255) check (\"{column}\" in ('queued', 'sent')) not null)"
+        )))
+        .statement()
+        .await?;
+        db.schema()
+            .alter(table, |table| {
+                table
+                    .enumeration(column.as_str(), ["queued", "sent", "bounced"])
+                    .change();
+            })
+            .await?;
+        db.query(db::sqlx::AssertSqlSafe(format!(
+            "insert into {table} (\"{column}\") values ('bounced')"
+        )))
+        .statement()
+        .await
+    }
+    .await;
+    admin
+        .query(db::sqlx::AssertSqlSafe(format!(
+            "drop database {database} with (force)"
+        )))
+        .statement()
+        .await?;
+    changed?;
     Ok(())
 }

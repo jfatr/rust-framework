@@ -439,7 +439,7 @@ impl Ddl {
                 }
                 let alter = format!("alter table {table} {}", clauses.join(", "));
                 if let Type::Enum(_) = column.kind {
-                    self.sql(self.replacing_legacy_enum_check(&table, &column.name, &alter)?);
+                    self.sql(self.replacing_legacy_enum_check(&blueprint.table, &table, &column.name, &alter)?);
                 } else {
                     self.sql(alter);
                 }
@@ -462,25 +462,41 @@ impl Ddl {
 
     /// A `do` block that runs `alter`, the change of `column` into an enumeration, after dropping
     /// the check of an enumeration created before its check had a name. PostgreSQL named that check
-    /// itself, and the name it holds changes with long names, restores, and renames, so the block
-    /// finds it by what it is: a check on the column alone that compares it with literals, on a
-    /// column without its `<column>_enum` check yet. One statement keeps the drop and the change
-    /// together.
-    fn replacing_legacy_enum_check(&self, table: &str, column: &str, alter: &str) -> Result<String> {
-        let relation = self.text(table)?;
+    /// `<table>_<column>_check`, shortened its own way past 63 bytes, and an earlier `change` wrote
+    /// the name whole, which PostgreSQL cut at the end. The block drops a check with either name
+    /// that's on the column alone, and only while the column has no `<column>_enum` check, so a
+    /// table created since keeps your checks. One statement keeps the drop and the change together.
+    ///
+    /// Both names are measured in the database's encoding, so PostgreSQL works them out: the cast to
+    /// `name` cuts as it does, and the loops shorten the longer of the table's and the column's
+    /// names, as its `makeObjectName` does, to leave room for `_check`.
+    fn replacing_legacy_enum_check(
+        &self,
+        table: &TableName,
+        quoted_table: &str,
+        column: &str,
+        alter: &str,
+    ) -> Result<String> {
+        let relation = self.text(quoted_table)?;
+        let column_text = self.text(column)?;
+        let room = POSTGRES_NAME_BYTES - "_check".len() - 1;
         let body = format!(
-            "declare legacy record; begin \
+            "declare legacy record; t text := {}; c text := {column_text}; \
+             tb int := octet_length(t); cb int := octet_length(c); begin \
              if not exists (select from pg_constraint where conrelid = {relation}::regclass and conname = {} \
              and contype = 'c') then \
+             while tb + cb > {room} loop if tb > cb then tb := tb - 1; else cb := cb - 1; end if; end loop; \
+             while octet_length(t) > tb loop t := left(t, -1); end loop; \
+             while octet_length(c) > cb loop c := left(c, -1); end loop; \
              for legacy in select conname from pg_constraint where conrelid = {relation}::regclass \
-             and contype = 'c' and conkey = array[(select attnum from pg_attribute \
-             where attrelid = {relation}::regclass and attname = {})] \
-             and pg_get_constraintdef(oid) ~ {} loop \
+             and contype = 'c' and conname in ((t || '_' || c || '_check')::name, {}::name) \
+             and conkey = array[(select attnum from pg_attribute \
+             where attrelid = {relation}::regclass and attname = {column_text})] loop \
              execute format('alter table %s drop constraint %I', {relation}, legacy.conname); \
              end loop; end if; {alter}; end",
+            self.text(&table.name)?,
             self.text(&enum_check(column))?,
-            self.text(column)?,
-            self.text(&legacy_enum_check_pattern())?,
+            self.text(&format!("{}_{column}_check", table.name))?,
         );
         Ok(format!("do {}", dollar_quoted(&body)))
     }
@@ -1114,24 +1130,16 @@ fn enum_check(column: &str) -> String {
         return name;
     }
     let hash = format!("_{:016x}_enum", fnv1a(column.bytes()));
-    let mut kept = POSTGRES_NAME_BYTES - hash.len();
-    while !column.is_char_boundary(kept) {
-        kept -= 1;
-    }
-    format!("{}{hash}", &column[..kept])
+    format!("{}{hash}", clipped(column, POSTGRES_NAME_BYTES - hash.len()))
 }
 
-/// A regular expression for the whole definition PostgreSQL shows of an enumeration's check from
-/// before the check had a name, `varchar(255) check (<column> in (...))`: the column, or the column
-/// cast to text, compared with a list of literals or with one, in each form PostgreSQL stores it
-/// after creating the check, changing the column's type, or restoring a dump. A check with anything
-/// else in it, such as `or`, `and`, or a function, doesn't match.
-fn legacy_enum_check_pattern() -> String {
-    let literal = "'([^']|'')*'";
-    let item = format!(r"({literal}::(character varying|text)|\({literal}::character varying\)::text)");
-    format!(
-        r"^CHECK \(\((\([^()]+\)::text|[^()]+) = (ANY \(\(?ARRAY\[{item}(, {item})*\](\)::text\[\])?\)|{literal}::text)\)\)$"
-    )
+/// `name`'s first `bytes` bytes, or fewer to end on a character.
+fn clipped(name: &str, bytes: usize) -> &str {
+    let mut end = bytes.min(name.len());
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
 }
 
 /// The most bytes PostgreSQL keeps of a name.

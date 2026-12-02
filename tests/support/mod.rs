@@ -140,6 +140,25 @@ pub async fn mysql_or_mariadb_url() -> laravel::Result<String> {
     })
 }
 
+/// The URL of the database named `name` on the server that `url` points at, with `url`'s
+/// credentials and the rest of its query. PostgreSQL takes a `dbname` in the query over the path,
+/// so the path is left the one place that names the database.
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+pub fn database_url(url: &str, name: &str) -> String {
+    let mut url = url::Url::parse(url).expect("the URL is valid");
+    url.set_path(name);
+    let kept: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(key, _)| key != "dbname")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    url.set_query(None);
+    if !kept.is_empty() {
+        url.query_pairs_mut().extend_pairs(kept);
+    }
+    url.into()
+}
+
 /// A connection to a new, empty database named `name` on the server that `url` points at.
 #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
 pub async fn fresh_database(url: &str, name: &str) -> laravel::Result<laravel::config::database::ConnectionConfig> {
@@ -147,7 +166,6 @@ pub async fn fresh_database(url: &str, name: &str) -> laravel::Result<laravel::c
     use laravel::db::DatabaseManager;
     use laravel::db::sqlx::AssertSqlSafe;
 
-    let (server, _) = url.rsplit_once('/').expect("the URL names a database");
     let force = if url.starts_with("postgres") {
         " WITH (FORCE)"
     } else {
@@ -162,7 +180,7 @@ pub async fn fresh_database(url: &str, name: &str) -> laravel::Result<laravel::c
     }
     connection.close().await;
 
-    Ok(ConnectionConfig::new(format!("{server}/{name}")))
+    Ok(ConnectionConfig::new(database_url(url, name)))
 }
 
 /// The message of the panic that `assertion` fails with.
