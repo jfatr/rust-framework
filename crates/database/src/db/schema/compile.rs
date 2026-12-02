@@ -257,6 +257,20 @@ impl Ddl {
                     self.quote(to)
                 );
                 self.sql(sql);
+                // An enumeration's check is named after its column, and `change` drops it by that name.
+                // `rename constraint` has no `if exists`, and only an enumeration has the check.
+                if self.driver == Driver::Postgres {
+                    let (old, new) = (enum_check(from), enum_check(to));
+                    let body = format!(
+                        "begin if exists (select from pg_constraint where conrelid = {}::regclass and conname = {} \
+                         and contype = 'c') then alter table {table} rename constraint {} to {}; end if; end",
+                        self.text(&table)?,
+                        self.text(&old)?,
+                        self.quote(&old),
+                        self.quote(&new)
+                    );
+                    self.sql(format!("do {}", dollar_quoted(&body)));
+                }
             }
             Command::DropPrimary => match self.driver {
                 Driver::Postgres => {
@@ -382,13 +396,24 @@ impl Ddl {
             }
             Driver::Postgres => {
                 let name = self.quote(&column.name);
-                let mut clauses = vec![format!("alter column {name} type {}", self.change_type(column)?)];
+                // The new definition replaces the old one whole, so an enumeration's check goes
+                // whatever the new type is. Its name doesn't hold the table's, so it outlives a
+                // table rename, and `rename_column` renames it with its column.
+                let check = self.quote(&enum_check(&column.name));
+                let mut clauses = vec![format!("drop constraint if exists {check}")];
+                if let Type::Enum(_) = column.kind {
+                    // An enumeration created before its check had a name has the one PostgreSQL made up.
+                    let generated = self.quote(&format!("{}_{}_check", blueprint.table.name, column.name));
+                    clauses.push(format!("drop constraint if exists {generated}"));
+                }
+                let mut alter_type = format!("alter column {name} type {}", self.change_type(column)?);
                 if let Some(collation) = &column.collation {
-                    let _ = write!(clauses[0], " collate {}", self.quote(collation));
+                    let _ = write!(alter_type, " collate {}", self.quote(collation));
                 }
                 if let Some(using) = &column.using {
-                    let _ = write!(clauses[0], " using {}", self.expr(using)?);
+                    let _ = write!(alter_type, " using {}", self.expr(using)?);
                 }
+                clauses.push(alter_type);
                 if !matches!(column.value, Some(ColumnValue::Stored(_) | ColumnValue::Virtual(_))) {
                     let nullability = if column.nullable {
                         "drop not null"
@@ -411,10 +436,7 @@ impl Ddl {
                     None if is_auto_increment(column) => {}
                     None => clauses.push(format!("alter column {name} drop default")),
                 }
-                // The check constraint that holds an enumeration's values is named after its column.
                 if let Type::Enum(values) = &column.kind {
-                    let check = self.quote(&format!("{}_{}_check", blueprint.table.name, column.name));
-                    clauses.push(format!("drop constraint if exists {check}"));
                     clauses.push(format!(
                         "add constraint {check} check ({name} in ({}))",
                         self.list(values)?
@@ -795,7 +817,8 @@ impl Ddl {
                 Type::Decimal { total, places } => format!("decimal({total}, {places})"),
                 Type::Boolean => "boolean".into(),
                 Type::Enum(values) => format!(
-                    "varchar(255) check ({} in ({}))",
+                    "varchar(255) constraint {} check ({} in ({}))",
+                    self.quote(&enum_check(&column.name)),
                     self.quote(&column.name),
                     self.list(values)?
                 ),
@@ -1053,6 +1076,23 @@ fn current_timestamp(driver: Driver, kind: &Type) -> String {
 /// The sequence PostgreSQL creates for a serial column, in its table's schema.
 fn sequence(driver: Driver, table: &TableName, column: &str) -> String {
     table.in_schema(driver, &format!("{}_{column}_seq", table.name))
+}
+
+/// The name of the check that holds a PostgreSQL enumeration's values. It ends in `_enum`, not
+/// `_check`, so it can't be a check named the way the schema guide names your own.
+fn enum_check(column: &str) -> String {
+    format!("{column}_enum")
+}
+
+/// A `$tag$`-quoted string for a PostgreSQL function body, with a tag the body doesn't contain.
+fn dollar_quoted(body: &str) -> String {
+    let mut tag = String::from("$body$");
+    let mut counter = 0;
+    while body.contains(&tag) {
+        counter += 1;
+        tag = format!("$body{counter}$");
+    }
+    format!("{tag} {body} {tag}")
 }
 
 const fn postgres_integer(size: IntegerSize) -> &'static str {

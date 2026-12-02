@@ -191,7 +191,7 @@ fn column_types_compile_for_postgres() {
     assert_eq!(
         sql(&postgres().schema().create("types", types)),
         [
-            r#"create table "types" ("a" serial not null primary key, "b" smallint not null, "c" smallint not null, "d" integer not null, "e" bigint not null, "f" float(53) not null, "g" double precision not null, "h" char(2) not null, "i" text not null, "j" text not null, "k" text not null, "l" varchar(255) check ("l" in (E'x', E'y')) not null, "m" jsonb not null, "n" date not null, "o" timestamp(3) without time zone not null, "p" timestamp(6) without time zone not null, "q" time(6) without time zone not null, "r" time(6) with time zone not null, "s" timestamp(6) without time zone not null, "t" integer not null, "u" bytea not null, "v" bytea not null, "w" uuid not null, "x" char(26) not null, "y" varchar(45) not null, "z" varchar(17) not null, "aa" uuid not null, "ab" bytea not null, "taggable_type" varchar(255) not null, "taggable_id" bigint not null, "remember_token" varchar(100) null)"#,
+            r#"create table "types" ("a" serial not null primary key, "b" smallint not null, "c" smallint not null, "d" integer not null, "e" bigint not null, "f" float(53) not null, "g" double precision not null, "h" char(2) not null, "i" text not null, "j" text not null, "k" text not null, "l" varchar(255) constraint "l_enum" check ("l" in (E'x', E'y')) not null, "m" jsonb not null, "n" date not null, "o" timestamp(3) without time zone not null, "p" timestamp(6) without time zone not null, "q" time(6) without time zone not null, "r" time(6) with time zone not null, "s" timestamp(6) without time zone not null, "t" integer not null, "u" bytea not null, "v" bytea not null, "w" uuid not null, "x" char(26) not null, "y" varchar(45) not null, "z" varchar(17) not null, "aa" uuid not null, "ab" bytea not null, "taggable_type" varchar(255) not null, "taggable_id" bigint not null, "remember_token" varchar(100) null)"#,
             r#"create index "types_taggable_type_taggable_id_index" on "types" ("taggable_type", "taggable_id")"#,
         ]
     );
@@ -304,8 +304,8 @@ fn changing_columns_compiles_for_postgres() {
     assert_eq!(
         sql(&postgres().schema().alter("users", changed_columns)),
         [
-            r#"alter table "users" alter column "name" type varchar(50), alter column "name" drop not null, alter column "name" drop default"#,
-            r#"alter table "users" alter column "votes" type integer, alter column "votes" set not null, alter column "votes" set default 5"#,
+            r#"alter table "users" drop constraint if exists "name_enum", alter column "name" type varchar(50), alter column "name" drop not null, alter column "name" drop default"#,
+            r#"alter table "users" drop constraint if exists "votes_enum", alter column "votes" type integer, alter column "votes" set not null, alter column "votes" set default 5"#,
             r#"comment on column "users"."name" is null"#,
             r#"comment on column "users"."votes" is E'Up minus down'"#,
         ]
@@ -315,8 +315,44 @@ fn changing_columns_compiles_for_postgres() {
             table.date("birthday").change().using(db::raw!("birthday::date"));
         })),
         [
-            r#"alter table "users" alter column "birthday" type date using birthday::date, alter column "birthday" set not null, alter column "birthday" drop default"#,
+            r#"alter table "users" drop constraint if exists "birthday_enum", alter column "birthday" type date using birthday::date, alter column "birthday" set not null, alter column "birthday" drop default"#,
             r#"comment on column "users"."birthday" is null"#,
+        ]
+    );
+}
+
+/// An enumeration's check is named after its column alone, so `change` finds it after a table
+/// rename, and `rename_column` renames it with its column.
+#[cfg(feature = "database-postgres")]
+#[test]
+fn enumeration_checks_are_named_after_their_column_on_postgres() {
+    assert_eq!(
+        sql(&postgres().schema().create("tickets", |table| {
+            table.enumeration("status", ["open", "closed"]);
+        })),
+        [
+            r#"create table "tickets" ("status" varchar(255) constraint "status_enum" check ("status" in (E'open', E'closed')) not null)"#
+        ]
+    );
+    assert_eq!(
+        sql(&postgres().schema().alter("tickets", |table| {
+            table.enumeration("status", ["open", "closed", "archived"]).change();
+            table.string("title").change();
+        })),
+        [
+            r#"alter table "tickets" drop constraint if exists "status_enum", drop constraint if exists "tickets_status_check", alter column "status" type varchar(255), alter column "status" set not null, alter column "status" drop default, add constraint "status_enum" check ("status" in (E'open', E'closed', E'archived'))"#,
+            r#"alter table "tickets" drop constraint if exists "title_enum", alter column "title" type varchar(255), alter column "title" set not null, alter column "title" drop default"#,
+            r#"comment on column "tickets"."status" is null"#,
+            r#"comment on column "tickets"."title" is null"#,
+        ]
+    );
+    assert_eq!(
+        sql(&postgres().schema().alter("billing.tickets", |table| {
+            table.rename_column("status", "state");
+        })),
+        [
+            r#"alter table "billing"."tickets" rename column "status" to "state""#,
+            r#"do $body$ begin if exists (select from pg_constraint where conrelid = E'"billing"."tickets"'::regclass and conname = E'status_enum' and contype = 'c') then alter table "billing"."tickets" rename constraint "status_enum" to "state_enum"; end if; end $body$"#,
         ]
     );
 }
@@ -388,6 +424,7 @@ fn dropping_and_renaming_compiles_for_postgres() {
         sql(&postgres().schema().alter("users", dropped)),
         [
             r#"alter table "users" rename column "bio" to "about""#,
+            r#"do $body$ begin if exists (select from pg_constraint where conrelid = E'"users"'::regclass and conname = E'bio_enum' and contype = 'c') then alter table "users" rename constraint "bio_enum" to "about_enum"; end if; end $body$"#,
             r#"alter table "users" drop column "legacy_flags", drop column "legacy_notes""#,
             r#"drop index "users_team_id_index""#,
             r#"alter table "users" drop constraint "users_slug_unique""#,
@@ -1139,9 +1176,78 @@ async fn execution_contract(db: AnyConnection) -> laravel::Result<()> {
     assert!(db.schema().foreign_keys("sb_tickets").await?.is_empty());
     db.schema().drop("sb_tickets").await?;
 
+    enumeration_changes(&db).await?;
+
     db.schema().drop("sb_articles").await?;
     db.schema().drop("sb_users").await?;
     assert!(!db.schema().has_table("sb_users").await?);
+
+    Ok(())
+}
+
+/// `change` replaces an enumeration's values after its table and column are renamed, whatever
+/// their names' length, and a column that's no longer an enumeration takes any value.
+async fn enumeration_changes(db: &AnyConnection) -> laravel::Result<()> {
+    // Together these names are longer than PostgreSQL's 63 bytes for a name it makes up.
+    let long = "sb_queued_subscription_notification_deliveries";
+    for table in ["sb_issues", "sb_tickets", long] {
+        db.schema().drop_if_exists(table).await?;
+    }
+
+    db.schema()
+        .create("sb_tickets", |table| {
+            table.id();
+            table.enumeration("status", ["open", "closed"]);
+            table.integer("votes").default(0);
+            table.check("sb_tickets_votes_check", col("votes").ge(0));
+        })
+        .await?;
+    db.schema().rename("sb_tickets", "sb_issues").await?;
+    db.schema()
+        .alter("sb_issues", |table| table.rename_column("status", "state"))
+        .await?;
+    db.schema()
+        .alter("sb_issues", |table| {
+            table.enumeration("state", ["open", "closed", "archived"]).change();
+            table.big_integer("votes").default(0).change();
+        })
+        .await?;
+    let issues = || db.table("sb_issues");
+    issues().insert(values! { state: "archived" }).await?;
+    assert!(
+        issues().insert(values! { state: "lost" }).await.is_err(),
+        "the new values are checked"
+    );
+    assert!(
+        issues().insert(values! { state: "open", votes: -1 }).await.is_err(),
+        "changing a column keeps the checks you named"
+    );
+
+    db.schema()
+        .alter("sb_issues", |table| {
+            table.string("state").change();
+        })
+        .await?;
+    issues().insert(values! { state: "lost" }).await?;
+    db.schema().drop("sb_issues").await?;
+
+    db.schema()
+        .create(long, |table| {
+            table.id();
+            table.enumeration("delivery_channel_status", ["queued", "sent"]);
+        })
+        .await?;
+    db.schema()
+        .alter(long, |table| {
+            table
+                .enumeration("delivery_channel_status", ["queued", "sent", "bounced"])
+                .change();
+        })
+        .await?;
+    db.table(long)
+        .insert(values! { delivery_channel_status: "bounced" })
+        .await?;
+    db.schema().drop(long).await?;
 
     Ok(())
 }

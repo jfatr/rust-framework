@@ -279,6 +279,8 @@ tx.schema()
 
 Because `.change()` replaces the column's full definition, include every modifier the column should retain. Any modifier you omit is removed; for example, omitting `.nullable()` changes a nullable column back to `NOT NULL`.
 
+On PostgreSQL, an `enumeration` column keeps its allowed values in a check constraint named after the column, such as `status_enum`. Changing the column replaces that check with the new values, or removes it when the column is no longer an enumeration. Enumeration columns created before this naming have a check PostgreSQL named itself, such as `tickets_status_check`. Changing one into another enumeration still replaces that check, but if the column or its table was renamed, or the column becomes another type, drop the old check with `table.drop_check(..)` in an earlier `alter`.
+
 When changing a column's type on PostgreSQL requires an explicit cast, chain `.using(...)` to convert existing values:
 
 ```rust
@@ -441,7 +443,7 @@ tx.schema()
     .await?;
 ```
 
-To remove an existing check constraint, call `table.drop_check("products_price_check")`.
+To remove an existing check constraint, call `table.drop_check("products_price_check")`. On PostgreSQL, names ending in `_enum` hold [enumeration values](#changing-columns), so give your own checks another name.
 
 <a name="vector-columns"></a>
 ## Vector columns
