@@ -825,6 +825,30 @@ db::transaction(async |_| place_order(1, 4_999).await).await?;
 
 When no transaction is active, the callback runs immediately. If the transaction rolls back, Laravel discards it. Inside a nested savepoint, the callback waits until the outermost transaction commits.
 
+`db::after_commit` waits for the innermost transaction, whichever connection it's on. When your work depends on one connection's data, call `after_commit` on that connection instead. It waits for that connection's transaction, even when a transaction on another connection is nested inside it and commits first:
+
+```rust
+use laravel::db;
+
+let tenant_id = 7_i64;
+
+db::connection("central")?
+    .after_commit(move || async move {
+        tracing::info!(tenant_id, "Tenant saved");
+
+        Ok(())
+    })
+    .await?;
+```
+
+To check whether a transaction is open, call `db::in_transaction()` for the default connection, or `in_transaction()` on a connection. Both are `true` only where queries on that connection join the transaction, so a cache can skip rows that a rollback could still undo:
+
+```rust
+if !db::connection("central")?.in_transaction() {
+    // Cache the rows...
+}
+```
+
 The callback runs after the connection is released, so it may query the committed data. Its closure must own what it captures, which is why the example uses `async move`. If the callback fails, `db::transaction` returns an `AfterCommitError`, while the committed data remains saved.
 
 After-commit callbacks are held in memory, so they are lost if the process stops before they run. For durable follow-up work, [dispatch a queued job](queues.md) instead. Jobs dispatched inside a transaction automatically wait for the commit, and so do [events](events.md#database-transactions), except for listeners marked `at_dispatch`.

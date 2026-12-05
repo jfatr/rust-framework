@@ -233,7 +233,7 @@ impl<DB: Backend> Connection<DB> {
         match super::callbacks::enclosing(self.entry.id) {
             Enclosing::Outside => Ok(None),
             Enclosing::Joins(frame) => Ok(Joined::from_frame(frame)),
-            Enclosing::OtherTask => {
+            Enclosing::OtherTask(_) => {
                 let query = sql.map_or_else(|| "this query".to_owned(), |sql| format!("the query `{sql}`"));
                 Err(crate::error::fail(format!(
                     "database connection `{}` has a transaction open in another task, such as the one that \
@@ -246,9 +246,81 @@ impl<DB: Backend> Connection<DB> {
         }
     }
 
-    /// Whether this task's queries on this handle join an open transaction.
-    pub(super) fn in_transaction(&self) -> bool {
+    /// Return whether this handle's queries join a transaction open on this connection in the
+    /// current task.
+    ///
+    /// It's `true` inside a [`transaction`](Self::transaction) closure or a
+    /// [`scope`](Transaction::scope) on this connection, including in a savepoint, and `false`
+    /// outside one, inside another connection's transaction, and on a handle from
+    /// [`outside_transaction`](Self::outside_transaction). Use it to skip work a rollback could
+    /// invalidate, such as caching rows the transaction has read.
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "database-sqlite")]
+    /// # async fn example() -> laravel::Result<()> {
+    /// use laravel::db::{self, sqlx::Sqlite};
+    ///
+    /// let connection = db::default_connection_for::<Sqlite>()?;
+    /// assert!(!connection.in_transaction());
+    ///
+    /// connection
+    ///     .transaction(async |_| {
+    ///         assert!(db::default_connection_for::<Sqlite>()?.in_transaction());
+    ///
+    ///         Ok(())
+    ///     })
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn in_transaction(&self) -> bool {
         matches!(self.joined(None), Ok(Some(_)))
+    }
+
+    /// Run `callback` once the transaction open on this connection commits, or right away when
+    /// this connection has none.
+    ///
+    /// Unlike [`db::after_commit`](super::after_commit), which follows the innermost transaction on
+    /// any connection, this waits for this connection's transaction, even when a transaction on
+    /// another connection is nested inside it and commits first. Inside a savepoint, the work waits
+    /// for the outermost transaction to commit, and a rollback discards it. On a handle from
+    /// [`outside_transaction`](Self::outside_transaction), the work runs right away. See
+    /// [`db::after_commit`](super::after_commit) for where and when the work runs.
+    ///
+    /// ```no_run
+    /// # async fn example() -> laravel::Result<()> {
+    /// use laravel::db;
+    ///
+    /// let tenant_id = 7_i64;
+    ///
+    /// db::connection("central")?
+    ///     .after_commit(move || async move {
+    ///         tracing::info!(tenant_id, "Tenant saved");
+    ///
+    ///         Ok(())
+    ///     })
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns `callback`'s error when the callback runs right away, and returns an error when the
+    /// connection's transaction has already rolled back.
+    pub async fn after_commit<F, Fut>(&self, callback: F) -> Result<()>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        let frame = if self.outside_transaction {
+            None
+        } else {
+            match super::callbacks::enclosing(self.entry.id) {
+                Enclosing::Outside => None,
+                Enclosing::Joins(frame) | Enclosing::OtherTask(frame) => Some(frame),
+            }
+        };
+        super::callbacks::register(frame, callback).await
     }
 
     /// How many attempts a transaction gets, and which errors retry it. Inside a pending transaction of

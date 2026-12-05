@@ -898,6 +898,37 @@ pub fn connection_for<DB: Backend>(name: &str) -> Result<Connection<DB>> {
     connection(name)?.typed()
 }
 
+/// Return whether queries on the default connection join a transaction open in the current task.
+/// Inside [`using_connection`], this checks the connection that call names. For another
+/// connection, call [`AnyConnection::in_transaction`].
+///
+/// ```no_run
+/// # async fn example() -> laravel::Result<()> {
+/// use laravel::db;
+///
+/// assert!(!db::in_transaction()?);
+///
+/// db::transaction(async |_| {
+///     assert!(db::in_transaction()?);
+///
+///     Ok(())
+/// })
+/// .await?;
+/// # Ok(()) }
+/// ```
+///
+/// # Errors
+///
+/// Returns an error when the default connection can't be resolved.
+///
+/// # Panics
+///
+/// Panics outside an application context.
+#[track_caller]
+pub fn in_transaction() -> Result<bool> {
+    Ok(default_connection()?.in_transaction())
+}
+
 /// Begin a transaction on the default connection's writer, which you commit or roll back
 /// yourself.
 ///

@@ -1001,6 +1001,72 @@ async fn ambient_callbacks_are_isolated_between_joined_transactions_and_inherite
     .await
 }
 
+#[tokio::test]
+async fn connections_report_their_own_transaction_and_defer_work_until_it_commits() -> laravel::Result<()> {
+    let app = application();
+    app.scope(async || {
+        let primary = db::default_connection()?;
+        let records = Arc::new(Mutex::new(Vec::new()));
+        assert!(!db::in_transaction()?);
+        assert!(!primary.in_transaction());
+        primary.after_commit(push(&records, 0)).await?;
+        assert_eq!(*records.lock().unwrap(), [0]);
+
+        primary
+            .transaction({
+                let records = Arc::clone(&records);
+                async move |_| {
+                    assert!(db::in_transaction()?);
+                    assert!(db::default_connection()?.in_transaction());
+                    assert!(!db::default_connection()?.outside_transaction().in_transaction());
+                    assert!(!db::connection("reporting")?.in_transaction());
+
+                    db::connection("reporting")?
+                        .transaction({
+                            let records = Arc::clone(&records);
+                            async move |_| {
+                                assert!(db::in_transaction()?);
+                                assert!(db::connection("reporting")?.in_transaction());
+                                db::default_connection()?.after_commit(push(&records, 1)).await?;
+                                db::after_commit(push(&records, 2)).await?;
+                                db::connection("reporting")?.after_commit(push(&records, 3)).await
+                            }
+                        })
+                        .await?;
+                    // The reporting commit runs only its own work, and the primary's waits...
+                    assert_eq!(*records.lock().unwrap(), [0, 2, 3]);
+
+                    let spawned = db::default_connection()?;
+                    let pushed = push(&records, 4);
+                    laravel::task::spawn(async move { spawned.after_commit(pushed).await }).await??;
+                    db::default_connection()?
+                        .outside_transaction()
+                        .after_commit(push(&records, 5))
+                        .await?;
+                    assert_eq!(*records.lock().unwrap(), [0, 2, 3, 5]);
+                    Ok(())
+                }
+            })
+            .await?;
+        assert_eq!(*records.lock().unwrap(), [0, 2, 3, 5, 1, 4]);
+
+        let rolled_back: laravel::Result<()> = primary
+            .transaction({
+                let records = Arc::clone(&records);
+                async move |_| {
+                    db::default_connection()?.after_commit(push(&records, 6)).await?;
+                    Err(laravel::abort_with(400, "Rollback the transaction"))
+                }
+            })
+            .await;
+        assert!(rolled_back.is_err());
+        assert!(!db::in_transaction()?);
+        assert_eq!(*records.lock().unwrap(), [0, 2, 3, 5, 1, 4]);
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
 #[cfg(feature = "database-postgres")]
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]

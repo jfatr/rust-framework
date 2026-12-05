@@ -176,9 +176,36 @@ impl AnyConnection {
         dispatch!(self, AnyConnection, connection => connection.outside_transaction().into())
     }
 
-    /// Whether this task's queries on this connection join an open transaction.
-    pub(crate) fn in_transaction(&self) -> bool {
+    /// Return whether this handle's queries join a transaction open on this connection in the
+    /// current task. See [`Connection::in_transaction`].
+    ///
+    /// ```no_run
+    /// # async fn example() -> laravel::Result<()> {
+    /// use laravel::db;
+    ///
+    /// if !db::connection("central")?.in_transaction() {
+    ///     // Cache the rows: no rollback can undo what was just read...
+    /// }
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn in_transaction(&self) -> bool {
         dispatch!(self, AnyConnection, connection => connection.in_transaction())
+    }
+
+    /// Run `callback` once the transaction open on this connection commits, or right away when
+    /// this connection has none. See [`Connection::after_commit`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `callback`'s error when the callback runs right away, and returns an error when the
+    /// connection's transaction has already rolled back.
+    pub async fn after_commit<F, Fut>(&self, callback: F) -> Result<()>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        dispatch!(self, AnyConnection, connection => connection.after_commit(callback).await)
     }
 
     /// Where writes go: a test's own database, the writer's first URL, or the connection's source.

@@ -334,7 +334,7 @@ pub enum Enclosing {
     /// The task runs the innermost pending transaction level on the connection.
     Joins(Arc<Frame>),
     /// The transaction is pending, but another task runs it, such as the task that spawned this one.
-    OtherTask,
+    OtherTask(Arc<Frame>),
 }
 
 pub fn enclosing(connection: u64) -> Enclosing {
@@ -346,7 +346,7 @@ pub fn enclosing(connection: u64) -> Enclosing {
             return if task == tokio::task::try_id() {
                 Enclosing::Joins(frame)
             } else {
-                Enclosing::OtherTask
+                Enclosing::OtherTask(frame)
             };
         }
         // A savepoint's parent is the level it nests in. An enclosing transaction on another connection is...
@@ -385,8 +385,9 @@ pub struct AfterCommitError {
 /// Runs `callback` once the current transaction commits, or right away when no transaction is open.
 ///
 /// The current transaction is the innermost one whose closure or
-/// [`scope`](super::Transaction::scope) this task is running, on any connection. Inside a
-/// savepoint, the work waits for the outermost transaction to commit. A rollback, or a failed
+/// [`scope`](super::Transaction::scope) this task is running, on any connection. To wait for one
+/// connection's transaction instead, call `after_commit` on that connection. Inside a savepoint,
+/// the work waits for the outermost transaction to commit. A rollback, or a failed
 /// attempt of [`transaction_with_attempts`](super::transaction_with_attempts), discards the work.
 /// Work started with `task::background` never belongs to a transaction, so it runs right away.
 ///
