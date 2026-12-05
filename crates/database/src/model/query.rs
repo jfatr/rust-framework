@@ -285,7 +285,7 @@ impl<M: Model> Builder<M> {
             query.select.order_by.push(M::META.key.asc());
         }
         select_joined_orders::<M>(&mut query);
-        let connection = query.connection_name();
+        let connection = query.reading_connection();
         crate::pagination::cursor_paginate(
             query,
             per_page,

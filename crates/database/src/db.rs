@@ -41,9 +41,9 @@ use self::routing::RoutingState;
 pub use self::backend::Backend;
 pub use self::builder::{
     Builder, Condition, Direction, Expr, InOrderOfColumn, IntoColumn, IntoCondition, IntoExpr, IntoList, IntoRows,
-    IntoSelections, IntoUpdates, MultipleRecordsFound, Order, OrderColumn, Raw, RecordNotFound, Search, Selection,
-    Source, Sql, Values, Vector, all, any, col, excluded, exists, expr, random, search, sub, table, union, union_all,
-    vector,
+    IntoSelections, IntoUpdates, Join, JoinType, MultipleRecordsFound, Order, OrderColumn, Raw, RecordNotFound, Search,
+    Selection, Source, Sql, Values, Vector, all, any, col, excluded, exists, expr, random, search, sub, table, union,
+    union_all, vector,
 };
 /// What the framework's search crate reads from conditions, orders, and queries. `laravel`
 /// doesn't export them.

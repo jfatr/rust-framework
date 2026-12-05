@@ -237,10 +237,53 @@ pub(crate) struct Select {
     pub(crate) lock: Option<Lock>,
 }
 
+/// One join of a query, which [`Builder::joins`] returns.
 #[derive(Clone, Debug)]
-pub(crate) struct Join {
+pub struct Join {
     pub(crate) source: Source,
     pub(crate) kind: JoinKind,
+}
+
+impl Join {
+    /// The table or subquery the join adds.
+    #[must_use]
+    pub const fn source(&self) -> &Source {
+        &self.source
+    }
+
+    /// Which kind of join this is.
+    #[must_use]
+    pub const fn join_type(&self) -> JoinType {
+        match self.kind {
+            JoinKind::Inner(_) => JoinType::Inner,
+            JoinKind::Left(_) => JoinType::Left,
+            JoinKind::Right(_) => JoinType::Right,
+            JoinKind::Cross => JoinType::Cross,
+        }
+    }
+
+    /// The condition the join matches rows on, or `None` for a cross join.
+    #[must_use]
+    pub const fn condition(&self) -> Option<&Condition> {
+        match &self.kind {
+            JoinKind::Inner(on) | JoinKind::Left(on) | JoinKind::Right(on) => Some(on),
+            JoinKind::Cross => None,
+        }
+    }
+}
+
+/// The kind of a [`Join`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum JoinType {
+    /// An `inner join`, which [`Builder::join`] adds.
+    Inner,
+    /// A `left join`, which [`Builder::left_join`] adds.
+    Left,
+    /// A `right join`, which [`Builder::right_join`] adds.
+    Right,
+    /// A `cross join`, which [`Builder::cross_join`] adds.
+    Cross,
 }
 
 #[derive(Clone, Debug)]
@@ -751,6 +794,100 @@ impl<M> Builder<M> {
     pub const fn use_write_connection(mut self) -> Self {
         self.use_write_connection = true;
         self
+    }
+}
+
+/// Methods that read a query's clauses, for code that receives a query it didn't build, such as
+/// a package that adds to a query or caches its rows. They change nothing and run nothing.
+///
+/// ```
+/// use laravel::db::{self, col};
+///
+/// let query = db::table("posts")
+///     .distinct()
+///     .order_by(col("created_at").desc())
+///     .limit(10);
+///
+/// assert!(query.is_distinct());
+/// assert_eq!(query.orders().len(), 1);
+/// assert_eq!(query.limit_value(), Some(10));
+/// assert_eq!(query.offset_value(), None);
+/// assert!(query.joins().is_empty());
+/// ```
+impl<M> Builder<M> {
+    /// The name of the connection the query would run on now: the name it was given with
+    /// [`connection`](Self::connection), or else the default connection's name, including the
+    /// one that [`db::using_connection`](crate::db::using_connection) selects. A query on a
+    /// handle from [`DatabaseManager::connect`](crate::db::DatabaseManager::connect) returns
+    /// that handle's [`name`](AnyConnection::name).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the connection isn't configured.
+    pub fn connection_name(&self) -> crate::Result<String> {
+        Ok(self.on.connection()?.name().to_owned())
+    }
+
+    /// Whether [`use_write_connection`](Self::use_write_connection) was called on the query.
+    #[must_use]
+    pub const fn uses_write_connection(&self) -> bool {
+        self.use_write_connection
+    }
+
+    /// Whether [`distinct`](Self::distinct) was called on the query.
+    #[must_use]
+    pub const fn is_distinct(&self) -> bool {
+        self.select.distinct
+    }
+
+    /// The query's joins, in the order they were added.
+    #[must_use]
+    pub fn joins(&self) -> &[Join] {
+        &self.select.joins
+    }
+
+    /// The expressions of the query's `group by` clause.
+    #[must_use]
+    pub fn groups(&self) -> &[Expr] {
+        &self.select.group_by
+    }
+
+    /// The conditions of the query's `having` clause, which it ANDs together.
+    #[must_use]
+    pub fn havings(&self) -> &[Condition] {
+        &self.select.having
+    }
+
+    /// The query's orderings, in the order they apply.
+    #[must_use]
+    pub fn orders(&self) -> &[Order] {
+        &self.select.order_by
+    }
+
+    /// The [`limit`](Self::limit) of the query, if it has one.
+    #[must_use]
+    pub const fn limit_value(&self) -> Option<u64> {
+        self.select.limit
+    }
+
+    /// The [`offset`](Self::offset) of the query, if it has one.
+    #[must_use]
+    pub const fn offset_value(&self) -> Option<u64> {
+        self.select.offset
+    }
+
+    /// Whether the query locks the rows it selects, as [`lock_for_update`](Self::lock_for_update),
+    /// [`shared_lock`](Self::shared_lock), [`skip_locked`](Self::skip_locked), and
+    /// [`no_wait`](Self::no_wait) make it do.
+    #[must_use]
+    pub const fn is_locking(&self) -> bool {
+        self.select.lock.is_some()
+    }
+
+    /// Whether the query reads the rows of a [`union`] or [`union_all`].
+    #[must_use]
+    pub const fn is_union(&self) -> bool {
+        matches!(self.select.from.0, SourceKind::Union { .. })
     }
 }
 
