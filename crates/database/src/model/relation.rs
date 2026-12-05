@@ -28,7 +28,18 @@ use crate::db::{Direction, SourceKind, col, exists, row_number, sub};
 
 /// The most keys that one eager-loading query binds. Larger key lists run as several queries, so
 /// no query exceeds a database's limit on bound parameters.
-pub(super) const CHUNK: usize = 1000;
+///
+/// Packages that load related rows by key can split their own key lists by the same size, so
+/// their queries stay as large as the framework's:
+///
+/// ```
+/// use laravel::model::KEYS_PER_QUERY;
+///
+/// let keys: Vec<i64> = (1..=2500).collect();
+/// let queries = keys.chunks(KEYS_PER_QUERY).count();
+/// assert_eq!(queries, 3);
+/// ```
+pub const KEYS_PER_QUERY: usize = 1000;
 
 const THROUGH: &str = "laravel_through_key";
 const ROW: &str = "laravel_row";
@@ -2038,7 +2049,7 @@ where
         grouped.select.offset = None;
 
         let mut rows = HashMap::new();
-        for keys in self.keys(parents).chunks(CHUNK) {
+        for keys in self.keys(parents).chunks(KEYS_PER_QUERY) {
             let chunk = grouped
                 .clone()
                 .filter(through.clone().is_in(keys.iter().cloned()))
@@ -2285,7 +2296,7 @@ where
     let per_parent = rows.select.limit.is_some() || rows.select.offset.is_some();
 
     let mut related = Vec::new();
-    for keys in keys.chunks(CHUNK) {
+    for keys in keys.chunks(KEYS_PER_QUERY) {
         let chunk = rows
             .clone()
             .filter(through.clone().is_in(keys.iter().cloned()))

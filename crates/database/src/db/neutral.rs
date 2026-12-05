@@ -99,6 +99,24 @@ impl fmt::Display for Driver {
 }
 
 impl Driver {
+    /// The most values that one statement can bind as parameters: 65,535 on PostgreSQL, MySQL and
+    /// MariaDB, and 32,766 on the bundled SQLite. A statement that binds more fails when it runs,
+    /// so a package that builds large `is_in` lists or multi-row inserts can split them by this
+    /// limit, less the bindings its query already has.
+    ///
+    /// ```
+    /// use laravel::db::Driver;
+    ///
+    /// assert_eq!(Driver::Postgres.max_bind_parameters(), 65_535);
+    /// assert_eq!(Driver::Sqlite.max_bind_parameters(), 32_766);
+    /// ```
+    pub const fn max_bind_parameters(self) -> usize {
+        match self {
+            Self::Postgres | Self::MySql | Self::MariaDb => 65_535,
+            Self::Sqlite => 32_766,
+        }
+    }
+
     /// Whether an insert can return the row it inserted, with `returning`. MariaDB can from 10.5,
     /// and the bundled SQLite from 3.35.
     pub(crate) const fn returns_inserted_rows(self) -> bool {
