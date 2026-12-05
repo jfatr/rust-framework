@@ -568,6 +568,12 @@ impl MySqlRow {
         self.0.columns_ref()[index].flags().contains(ColumnFlags::UNSIGNED_FLAG)
     }
 
+    /// Whether the column holds bytes rather than text: the `binary` character set, which
+    /// `BINARY`, `VARBINARY` and the `BLOB` types have.
+    fn is_binary(&self, index: usize) -> bool {
+        self.0.columns_ref()[index].character_set() == BINARY_CHARACTER_SET
+    }
+
     pub(crate) fn decode_bool(&self, index: usize) -> crate::Result<bool> {
         let col = self.col_type(index);
         match self.cell(index)? {
@@ -776,10 +782,24 @@ impl MySqlRow {
             ColumnType::MYSQL_TYPE_DATETIME | ColumnType::MYSQL_TYPE_DATETIME2 => self.decode_datetime(index)?.into(),
             ColumnType::MYSQL_TYPE_DATE | ColumnType::MYSQL_TYPE_NEWDATE => self.decode_date(index)?.into(),
             ColumnType::MYSQL_TYPE_TIME | ColumnType::MYSQL_TYPE_TIME2 => self.decode_time(index)?.into(),
+            ColumnType::MYSQL_TYPE_STRING
+            | ColumnType::MYSQL_TYPE_VAR_STRING
+            | ColumnType::MYSQL_TYPE_VARCHAR
+            | ColumnType::MYSQL_TYPE_TINY_BLOB
+            | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
+            | ColumnType::MYSQL_TYPE_LONG_BLOB
+            | ColumnType::MYSQL_TYPE_BLOB
+                if self.is_binary(index) =>
+            {
+                self.decode_bytes(index)?.into()
+            }
             _ => self.decode_string(index)?.into(),
         })
     }
 }
+
+/// The id of MySQL's `binary` character set, which a column of bytes reports.
+const BINARY_CHARACTER_SET: u16 = 63;
 
 fn mysql_type_mismatch(expected: &str, actual: ColumnType) -> crate::Error {
     crate::error::fail(format!(

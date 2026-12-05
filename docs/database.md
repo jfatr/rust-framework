@@ -402,6 +402,36 @@ impl Decode for UserTimeZone {
 }
 ```
 
+A row type that holds a [model](models.md) next to other columns implements `db::FromRow` by hand, and forwards `read_from` to the model. A query calls `read_from` with the name of the connection it read the row from, and the model keeps it so its writes go back to that connection. Without it, the model writes to the connection `#[model(connection = "..")]` names, or else to the default one:
+
+```rust
+use std::sync::Arc;
+
+use laravel::db::{FromRow, Row};
+
+use crate::models::Category;
+
+struct Node {
+    category: Category,
+    depth: i64,
+}
+
+impl FromRow for Node {
+    fn from_row(row: &Row) -> laravel::Result<Self> {
+        Ok(Self {
+            category: Category::from_row(row)?,
+            depth: row.try_get("depth")?,
+        })
+    }
+
+    fn read_from(&mut self, connection: &Arc<str>) {
+        self.category.read_from(connection);
+    }
+}
+```
+
+When you don't know a column's Rust type, `row.value("column")` reads it as a `db::Value`, decoded by the column's database type, which you can bind in another query. A binary column reads as `Value::Binary`. On PostgreSQL, cast a column of a type `db::Value` has no variant for, such as an `interval` or an array, to text in the query: PostgreSQL sends values in its binary encoding. To write a table or column name into SQL of your own, quote it for the connection's driver with `db::identifier::quote(driver, name)`, after checking it with `db::identifier::is_identifier_path`.
+
 <a name="typed-and-bulk-returning-writes"></a>
 ### Returning inserted IDs and rows
 

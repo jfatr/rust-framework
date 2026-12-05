@@ -82,6 +82,10 @@ async fn primitive_and_transaction_contract(connection: Connection) -> laravel::
     assert_eq!(row.try_get::<String>("email")?, "é' OR 1=1 -- {untrusted}");
     assert!(row.try_get::<bool>("active")?);
     assert_eq!(row.try_get::<Vec<u8>>("payload")?, payload);
+    assert_eq!(
+        row.value("payload")?,
+        laravel::db::Value::Binary(Some(payload.as_slice().into()))
+    );
     assert_eq!(row.try_get::<f64>("rating")?, 1.25);
     assert_eq!(row.try_get::<Option<String>>("optional_text")?, None);
     assert!(row.try_get::<String>("optional_text").is_err());

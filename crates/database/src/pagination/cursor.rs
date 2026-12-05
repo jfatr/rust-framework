@@ -263,6 +263,7 @@ fn to_json(value: &Value<'static>) -> Json {
         Value::Decimal(Some(value)) => tagged("decimal", value.to_string()),
         Value::Uuid(Some(value)) => tagged("uuid", value.to_string()),
         Value::Ulid(Some(value)) => tagged("ulid", value.to_string()),
+        Value::Binary(Some(value)) => tagged("binary", CURSOR.encode(value)),
         _ => Json::Null,
     }
 }
@@ -290,6 +291,7 @@ fn from_json(json: Json) -> Option<Value<'static>> {
                 "decimal" => value.parse::<crate::numeric::Decimal>().ok()?.into(),
                 "uuid" => value.parse::<crate::str::Uuid>().ok()?.into(),
                 "ulid" => value.parse::<crate::str::Ulid>().ok()?.into(),
+                "binary" => CURSOR.decode(value).ok()?.into(),
                 _ => return None,
             }
         }
@@ -649,8 +651,7 @@ mod query {
         let column = order
             .position
             .map_or_else(|| order.column.as_str().into(), crate::db::ColumnIndex::Position);
-        row.value(&column)
-            .map_err(|_| crate::error::fail(order.missing.clone()))
+        row.value(column).map_err(|_| crate::error::fail(order.missing.clone()))
     }
 
     /// The cursor at `row`, pointing at the rows after it, or before it.
@@ -700,6 +701,16 @@ mod tests {
             })
         );
         assert_eq!(Cursor::decode(&encoded), Some(cursor));
+    }
+
+    #[test]
+    fn binary_values_round_trip() {
+        let cursor = Cursor {
+            values: vec![("key".to_owned(), vec![0_u8, 255, 39].into())],
+            points_to_next: true,
+        };
+
+        assert_eq!(Cursor::decode(&cursor.encode()), Some(cursor));
     }
 
     #[test]

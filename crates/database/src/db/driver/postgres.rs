@@ -1073,7 +1073,7 @@ impl PgRow {
         let ty = self.column_type(index);
         Ok(match *ty {
             Type::BOOL => self.decode_bool(index)?.into(),
-            Type::INT2 | Type::INT4 | Type::INT8 => self.decode_i64(index)?.into(),
+            Type::INT2 | Type::INT4 | Type::INT8 | Type::OID => self.decode_i64(index)?.into(),
             Type::FLOAT4 | Type::FLOAT8 => self.decode_f64(index)?.into(),
             Type::NUMERIC => self.decode_decimal(index)?.into(),
             Type::TIMESTAMPTZ => self.decode_timestamp(index)?.into(),
@@ -1081,6 +1081,7 @@ impl PgRow {
             Type::DATE => self.decode_date(index)?.into(),
             Type::TIME => self.decode_time(index)?.into(),
             Type::UUID => self.decode_uuid(index)?.into(),
+            Type::BYTEA => self.decode_bytes(index)?.into(),
             _ => self.decode_string(index)?.into(),
         })
     }

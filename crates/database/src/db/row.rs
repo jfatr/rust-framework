@@ -32,16 +32,59 @@ pub trait FromRow: Sized {
     /// Returns an error when a column is missing, or a column's value can't be decoded.
     fn from_row(row: &Row) -> Result<Self>;
 
-    /// Record that the value was read from the connection named `connection`, as a model does so
-    /// that its writes go there too.
+    /// Record that the value was read from the connection named `connection`.
+    ///
+    /// A query calls this on each value it reads from a named connection, after
+    /// [`from_row`](Self::from_row). A model records the name, so that its writes and the queries
+    /// of its relations go to the same connection. The default does nothing.
+    ///
+    /// A row type that holds a model, such as a model with extra columns, forwards the call to the
+    /// model. Otherwise the model forgets its connection, and its writes go to the default one:
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use laravel::db::{FromRow, Row};
+    /// use laravel::model::model;
+    ///
+    /// #[model]
+    /// pub struct Category {
+    ///     pub id: i64,
+    ///     pub name: String,
+    /// }
+    ///
+    /// struct Node {
+    ///     category: Category,
+    ///     depth: i64,
+    /// }
+    ///
+    /// impl FromRow for Node {
+    ///     fn from_row(row: &Row) -> laravel::Result<Self> {
+    ///         Ok(Self {
+    ///             category: Category::from_row(row)?,
+    ///             depth: row.try_get("depth")?,
+    ///         })
+    ///     }
+    ///
+    ///     fn read_from(&mut self, connection: &Arc<str>) {
+    ///         self.category.read_from(connection);
+    ///     }
+    /// }
+    /// ```
+    fn read_from(&mut self, _connection: &Arc<str>) {}
+
+    /// Calls [`read_from`](Self::read_from). Kept for code written before `read_from` was public.
     #[doc(hidden)]
-    fn __read_from(&mut self, _connection: &Arc<str>) {}
+    fn __read_from(&mut self, connection: &Arc<str>) {
+        self.read_from(connection);
+    }
 }
 
 /// `T` from `row`, read from the connection named `connection`.
 pub(crate) fn read<T: FromRow>(row: &Row, connection: Option<&Arc<str>>) -> Result<T> {
     let mut value = T::from_row(row)?;
     if let Some(connection) = connection {
+        // Through the hidden method, so that a type that still overrides it keeps working.
         value.__read_from(connection);
     }
     Ok(value)
@@ -202,10 +245,21 @@ impl Row {
         Ok(dispatch_row!(self.0, row => row.is_null(index))?)
     }
 
-    /// The value of `column` as the column's database type decodes it, so binding it compares it
-    /// with the column as the same type.
-    pub(crate) fn value(&self, column: &ColumnIndex<'_>) -> Result<Value<'static>> {
-        let index = self.resolve_index(column)?;
+    /// Read a column by name or zero-based position as the [`Value`] its database type decodes
+    /// to, for code that doesn't know the column's Rust type.
+    ///
+    /// Binding the value compares it with the column as the same type. SQL NULL reads as
+    /// `Value::Text(None)`, and a binary column, such as PostgreSQL's `bytea` or a MySQL `BLOB`,
+    /// as `Value::Binary`. Cast a column of a type `Value` has no variant for, such as
+    /// PostgreSQL's `interval` or an array, to text in the query: PostgreSQL sends values in
+    /// its binary encoding, so without the cast the value is that encoding read as text, or an
+    /// error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the column is missing or its value can't be decoded.
+    pub fn value<'a>(&self, column: impl Into<ColumnIndex<'a>>) -> Result<Value<'static>> {
+        let index = self.resolve_index(&column.into())?;
         dispatch_row!(self.0, row => row.value(index))
     }
 }

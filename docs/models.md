@@ -1495,6 +1495,8 @@ A few fields are skipped automatically without any attribute:
 - **Unloaded relationships:** `BelongsTo`, `HasOne`, `HasMany`, and other relationship fields are omitted from JSON unless you eager-load them with `with` (and relationship aggregates like `posts_count` appear only when requested with `with_count`).
 - **Framework metadata:** Internal fields added by `#[model]`, such as the database connection the record was loaded from, are always skipped.
 
+Because the connection is skipped, a model deserialized from JSON writes to its `#[model(connection)]` or the default connection. Code that stores models elsewhere, such as a query cache, can keep `model.connection_name()` beside them and give it back with `model.set_connection(name)`. Both are methods of the `Model` trait, so they also work on a model a package only knows as `M: Model`.
+
 Standard Serde attributes also work on models: use `#[serde(rename = "...")]` on a column, `#[serde(rename_all = "camelCase")]` on the struct (which renames columns, loaded relationships, and relationship aggregates), or `#[serde(skip_serializing_if = "Option::is_none")]` to omit `None` values. Derive `Deserialize` on a model only when you need to deserialize it back from JSON, for example when storing it in the [cache](cache.md).
 
 When an endpoint needs a different JSON shape than your model (for example, exposing extra fields only to administrators or including computed properties), define a dedicated response struct deriving `Serialize` and return it with `Json`:

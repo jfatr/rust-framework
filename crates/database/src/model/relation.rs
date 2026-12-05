@@ -2610,8 +2610,8 @@ impl<K: Decode, N: Model, J: JoinItem<N>> FromRow for Related<K, N, J> {
         Ok(Self(row.try_get(THROUGH)?, N::from_row(row)?, J::__decode(row)?))
     }
 
-    fn __read_from(&mut self, connection: &Arc<str>) {
-        self.1.__read_from(connection);
+    fn read_from(&mut self, connection: &Arc<str>) {
+        self.1.read_from(connection);
     }
 }
 

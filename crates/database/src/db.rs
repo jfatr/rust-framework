@@ -7,7 +7,6 @@ mod connection;
 pub(crate) use laravel_core::db::defaults;
 mod diagnostics;
 mod driver;
-#[doc(hidden)]
 pub mod identifier;
 mod json;
 mod literal;
