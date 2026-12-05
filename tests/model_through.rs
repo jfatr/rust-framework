@@ -961,6 +961,315 @@ async fn of_many_and_through_filters_keep_nested_subqueries_on_the_same_table(ap
     .await
 }
 
+/// laravel/framework#62009: a self-relation's `latest_of_many` picks among each row's own replies
+/// for `has`, `with_count`, and `doesnt_have`, not among the outer rows.
+async fn a_self_of_many_correlates_has_count_and_doesnt_have_with_the_parent(app: Application) -> laravel::Result<()> {
+    mod threads {
+        use laravel::model::{HasMany, HasOne, model};
+
+        #[model]
+        pub struct Thread {
+            pub id: i64,
+            pub parent_id: Option<i64>,
+            #[has_many(foreign_key = "parent_id")]
+            pub replies: HasMany<Thread>,
+            #[has_one(foreign_key = "parent_id", latest_of_many)]
+            pub latest_reply: HasOne<Option<Thread>>,
+        }
+    }
+    use threads::Thread;
+
+    app.scope(async || {
+        let connection = db::default_connection()?;
+        connection
+            .schema()
+            .create("threads", |table| {
+                table.id();
+                table.big_integer("parent_id").nullable();
+            })
+            .await?;
+        // Threads 1 and 2 each have one reply, 3 and 4.
+        db::table("threads")
+            .insert([
+                db::values! { parent_id: None::<i64> },
+                db::values! { parent_id: None::<i64> },
+                db::values! { parent_id: 1 },
+                db::values! { parent_id: 2 },
+            ])
+            .await?;
+
+        let replied = Thread::query()
+            .has(Thread::latest_reply)
+            .order_by(Thread::id)
+            .pluck(Thread::id)
+            .await?;
+        assert_eq!(replied, [1, 2]);
+        let threads = Thread::query()
+            .with_count(Thread::latest_reply)
+            .order_by(Thread::id)
+            .get()
+            .await?;
+        let counts: Vec<u64> = threads.iter().map(|it| it.latest_reply.count()).collect();
+        assert_eq!(counts, [1, 1, 0, 0]);
+        let unreplied = Thread::query()
+            .doesnt_have(Thread::latest_reply)
+            .order_by(Thread::id)
+            .pluck(Thread::id)
+            .await?;
+        assert_eq!(unreplied, [3, 4]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// laravel/framework#62040: a `has_one_through` whose intermediate table is the parent's own picks
+/// among the products of each category's children, so the pick names the aliased intermediate rows.
+async fn a_has_one_through_of_many_through_its_own_table_picks_per_parent(app: Application) -> laravel::Result<()> {
+    mod shop {
+        use laravel::model::{HasMany, HasOneThrough, model};
+
+        #[model]
+        pub struct Category {
+            pub id: i64,
+            pub parent_id: Option<i64>,
+            #[has_many(foreign_key = "parent_id")]
+            pub children: HasMany<Category>,
+            #[has_many]
+            pub products: HasMany<Product>,
+            #[has_one_through(Category::children, Category::products, latest_of_many)]
+            pub latest_sub_product: HasOneThrough<Option<Product>>,
+        }
+
+        #[model]
+        pub struct Product {
+            pub id: i64,
+            pub category_id: i64,
+        }
+    }
+    use shop::{Category, Product};
+
+    app.scope(async || {
+        let connection = db::default_connection()?;
+        connection
+            .schema()
+            .create("categories", |table| {
+                table.id();
+                table.big_integer("parent_id").nullable();
+            })
+            .await?;
+        connection
+            .schema()
+            .create("products", |table| {
+                table.id();
+                table.big_integer("category_id");
+            })
+            .await?;
+        // Categories 3 and 4 are children of 1 and 2, and category 3 holds both products.
+        db::table("categories")
+            .insert([
+                db::values! { parent_id: None::<i64> },
+                db::values! { parent_id: None::<i64> },
+                db::values! { parent_id: 1 },
+                db::values! { parent_id: 2 },
+            ])
+            .await?;
+        db::table("products")
+            .insert([db::values! { category_id: 3 }, db::values! { category_id: 3 }])
+            .await?;
+        let (oldest, latest) = (1, 2);
+
+        let stocked = Category::query()
+            .has(Category::latest_sub_product)
+            .order_by(Category::id)
+            .pluck(Category::id)
+            .await?;
+        assert_eq!(stocked, [1]);
+        let on_latest = Category::query()
+            .has_where(Category::latest_sub_product, Product::id.eq(latest))
+            .pluck(Category::id)
+            .await?;
+        assert_eq!(on_latest, [1]);
+        let on_oldest = Category::query()
+            .has_where(Category::latest_sub_product, Product::id.eq(oldest))
+            .pluck(Category::id)
+            .await?;
+        assert_eq!(on_oldest, Vec::<i64>::new(), "the oldest product isn't the latest");
+        let categories = Category::query()
+            .with_count(Category::latest_sub_product)
+            .order_by(Category::id)
+            .get()
+            .await?;
+        let counts: Vec<(i64, u64)> = categories
+            .iter()
+            .map(|it| (it.id, it.latest_sub_product.count()))
+            .collect();
+        assert_eq!(counts, [(1, 1), (2, 0), (3, 0), (4, 0)]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// laravel/framework#62043: a self-relation's `of_many` by a column, a filtered one standing in for
+/// soft deletes, and `morph_one` of many each pick among the parent's own rows.
+async fn a_self_of_many_by_a_column_filter_or_morph_picks_per_parent(app: Application) -> laravel::Result<()> {
+    mod comments {
+        use laravel::model::{HasMany, HasOne, MorphMany, MorphOne, MorphTo, MorphType, model, morph};
+        use laravel::time::Timestamp;
+
+        #[model]
+        pub struct Thread {
+            pub id: i64,
+            pub parent_id: Option<i64>,
+            pub score: i64,
+            #[has_many(foreign_key = "parent_id")]
+            pub replies: HasMany<Thread>,
+            #[has_one(foreign_key = "parent_id", of_many(Thread::score, max))]
+            pub top_reply: HasOne<Option<Thread>>,
+        }
+
+        /// Laravel's `SoftDeletes` has no port, so a relation filter stands in for its scope.
+        #[model]
+        pub struct Post {
+            pub id: i64,
+            pub parent_id: Option<i64>,
+            pub deleted_at: Option<Timestamp>,
+            #[has_one(foreign_key = "parent_id", latest_of_many, filter = Post::deleted_at.is_null())]
+            pub latest_reply: HasOne<Option<Post>>,
+        }
+
+        #[morph]
+        pub enum Commentable {
+            Comment(Comment),
+        }
+
+        #[model]
+        pub struct Comment {
+            pub id: i64,
+            pub commentable_type: Option<MorphType<Commentable>>,
+            pub commentable_id: Option<i64>,
+            pub score: i64,
+            #[morph_to]
+            pub commentable: MorphTo<Option<Commentable>>,
+            #[morph_many(Comment::commentable)]
+            pub replies: MorphMany<Comment>,
+            #[morph_one(Comment::commentable, latest_of_many)]
+            pub latest_reply: MorphOne<Option<Comment>>,
+            #[morph_one(Comment::commentable, of_many(Comment::score, max))]
+            pub top_reply: MorphOne<Option<Comment>>,
+        }
+    }
+    use comments::{Comment, Post, Thread};
+
+    app.scope(async || {
+        let connection = db::default_connection()?;
+        connection
+            .schema()
+            .create("threads", |table| {
+                table.id();
+                table.big_integer("parent_id").nullable();
+                table.big_integer("score").default(0);
+            })
+            .await?;
+        connection
+            .schema()
+            .create("posts", |table| {
+                table.id();
+                table.big_integer("parent_id").nullable();
+                table.soft_deletes();
+            })
+            .await?;
+        connection
+            .schema()
+            .create("comments", |table| {
+                table.id();
+                table.nullable_morphs("commentable");
+                table.big_integer("score").default(0);
+            })
+            .await?;
+
+        // Thread 1 has the replies 3 and 4, scored 5 and 3, and thread 2 has reply 5, scored 1.
+        db::table("threads")
+            .insert([
+                db::values! { parent_id: None::<i64>, score: 0 },
+                db::values! { parent_id: None::<i64>, score: 0 },
+                db::values! { parent_id: 1, score: 5 },
+                db::values! { parent_id: 1, score: 3 },
+                db::values! { parent_id: 2, score: 1 },
+            ])
+            .await?;
+        let topped = Thread::query()
+            .has_where(Thread::top_reply, Thread::score.eq(5))
+            .pluck(Thread::id)
+            .await?;
+        assert_eq!(topped, [1], "`of_many` by a column");
+        let threads = Thread::query()
+            .with_count(Thread::top_reply)
+            .order_by(Thread::id)
+            .get()
+            .await?;
+        let counts: Vec<u64> = threads.iter().map(|it| it.top_reply.count()).collect();
+        assert_eq!(counts, [1, 1, 0, 0, 0], "`of_many` by a column");
+
+        // Post 1 has reply 3, and post 2's only reply, 4, is deleted.
+        db::table("posts")
+            .insert([
+                db::values! { parent_id: None::<i64> },
+                db::values! { parent_id: None::<i64> },
+                db::values! { parent_id: 1 },
+                db::values! { parent_id: 2 },
+            ])
+            .await?;
+        db::table("posts")
+            .filter(db::col("id").eq(4))
+            .update(db::values! { deleted_at: laravel::time::Timestamp::now() })
+            .await?;
+        let live = || Post::query().filter(Post::deleted_at.is_null());
+        let replied = live()
+            .has(Post::latest_reply)
+            .order_by(Post::id)
+            .pluck(Post::id)
+            .await?;
+        assert_eq!(replied, [1], "a filtered `latest_of_many`");
+        let posts = live().with_count(Post::latest_reply).order_by(Post::id).get().await?;
+        let counts: Vec<u64> = posts.iter().map(|it| it.latest_reply.count()).collect();
+        assert_eq!(counts, [1, 0, 0], "a filtered `latest_of_many`");
+
+        // Comments 1 and 2 are like threads 1 and 2, with their replies on the morph columns.
+        db::table("comments")
+            .insert([
+                db::values! { commentable_type: None::<&str>, commentable_id: None::<i64>, score: 0 },
+                db::values! { commentable_type: None::<&str>, commentable_id: None::<i64>, score: 0 },
+                db::values! { commentable_type: "comment", commentable_id: 1, score: 5 },
+                db::values! { commentable_type: "comment", commentable_id: 1, score: 3 },
+                db::values! { commentable_type: "comment", commentable_id: 2, score: 1 },
+            ])
+            .await?;
+        let replied = Comment::query()
+            .has(Comment::latest_reply)
+            .order_by(Comment::id)
+            .pluck(Comment::id)
+            .await?;
+        assert_eq!(replied, [1, 2], "`morph_one` of many");
+        let topped = Comment::query()
+            .has_where(Comment::top_reply, Comment::score.eq(5))
+            .pluck(Comment::id)
+            .await?;
+        assert_eq!(topped, [1], "`morph_one` of many by a column");
+        let comments = Comment::query()
+            .with_count(Comment::latest_reply)
+            .order_by(Comment::id)
+            .get()
+            .await?;
+        let counts: Vec<u64> = comments.iter().map(|it| it.latest_reply.count()).collect();
+        assert_eq!(counts, [1, 1, 0, 0, 0], "`morph_one` of many");
+
+        Ok(())
+    })
+    .await
+}
+
 on_each_database! {
     has_many_through_loads_each_parents_rows_with_one_query => "laravel_through_load",
     has_many_through_counts_and_filters_through_the_intermediate_rows => "laravel_through_has",
@@ -974,4 +1283,7 @@ on_each_database! {
     a_nested_binding_scopes_through_has_many_through => "laravel_through_bindings",
     aggregates_and_count_filters_reach_rows_through_the_intermediate_table => "laravel_through_aggregates",
     of_many_and_through_filters_keep_nested_subqueries_on_the_same_table => "laravel_through_shadowed",
+    a_self_of_many_correlates_has_count_and_doesnt_have_with_the_parent => "laravel_of_many_self",
+    a_has_one_through_of_many_through_its_own_table_picks_per_parent => "laravel_through_self_of_many",
+    a_self_of_many_by_a_column_filter_or_morph_picks_per_parent => "laravel_of_many_self_column",
 }
