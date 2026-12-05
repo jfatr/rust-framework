@@ -4,7 +4,7 @@ use std::any::Any;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use super::{Builder, JoinKind, Select};
+use super::{Builder, Join, JoinKind, Select};
 use crate::db::Value;
 use crate::db::identifier::TableName;
 use crate::db::sqlx::{SqlSafeStr, SqlStr};
@@ -450,14 +450,33 @@ pub(crate) struct Requalify<'a> {
 impl Requalify<'_> {
     pub(crate) fn select(&self, query: &mut Select) {
         self.sources(query);
+        for join in &mut query.joins {
+            self.join_condition(join);
+        }
         self.clauses(query);
     }
 
-    /// Requalify a nested query's derived tables and union members, and its clauses unless its own
-    /// `from` or `join` sources name `self.table`.
+    /// Requalify a nested query's derived tables and union members, and each of its clauses that
+    /// can't see a source of its own named `self.table`. A join's `on` sees the `from` source and
+    /// the joins up to its own, so a later join of that name hides the outer table only from the
+    /// clauses after it.
     fn subquery(&self, query: &mut Select) {
         self.sources(query);
-        if !self.shadows(query) {
+        let from = match &query.from.0 {
+            SourceKind::Union { .. } if query.only_reads_from() => false,
+            _ => self.binds(&query.from),
+        };
+        if from {
+            return;
+        }
+        let mut shadowed = false;
+        for join in &mut query.joins {
+            shadowed |= self.binds(&join.source);
+            if !shadowed {
+                self.join_condition(join);
+            }
+        }
+        if !shadowed {
             self.clauses(query);
         }
     }
@@ -469,14 +488,16 @@ impl Requalify<'_> {
         }
     }
 
+    fn join_condition(&self, join: &mut Join) {
+        if let JoinKind::Inner(on) | JoinKind::Left(on) | JoinKind::Right(on) = &mut join.kind {
+            self.condition(on);
+        }
+    }
+
+    /// Requalify the clauses that see every source: the columns, filters, groups and orders.
     fn clauses(&self, query: &mut Select) {
         for selection in &mut query.columns {
             self.expr(&mut selection.expr);
-        }
-        for join in &mut query.joins {
-            if let JoinKind::Inner(on) | JoinKind::Left(on) | JoinKind::Right(on) = &mut join.kind {
-                self.condition(on);
-            }
         }
         query.filter.iter_mut().for_each(|condition| self.condition(condition));
         query.group_by.iter_mut().for_each(|expr| self.expr(expr));
@@ -492,14 +513,6 @@ impl Requalify<'_> {
             }
             SourceKind::Table { .. } | SourceKind::Raw(_) => {}
         }
-    }
-
-    fn shadows(&self, query: &Select) -> bool {
-        let from = match &query.from.0 {
-            SourceKind::Union { .. } if query.only_reads_from() => false,
-            _ => self.binds(&query.from),
-        };
-        from || query.joins.iter().any(|join| self.binds(&join.source))
     }
 
     fn binds(&self, source: &Source) -> bool {

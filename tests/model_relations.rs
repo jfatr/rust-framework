@@ -2399,3 +2399,38 @@ async fn a_joined_model_serializes_its_join_row_under_join() -> laravel::Result<
         })
         .await
 }
+
+#[tokio::test]
+async fn a_self_relations_join_condition_ignores_a_later_join_of_the_same_name() -> laravel::Result<()> {
+    app()
+        .scope(async || {
+            seed().await?;
+            // The first join's condition can't see the later join named `categories`, so its
+            // `categories.id` is the counted child, category 2, whose tag is "php".
+            let tagged = |name: &str| {
+                db::exists(
+                    db::table("posts")
+                        .join("tags as a", db::col("a.id").eq(db::col("categories.id")))
+                        .join("tags as categories", db::col("posts.id").eq(1))
+                        .filter(db::col("a.name").eq(name.to_owned())),
+                )
+            };
+
+            let parents = Category::query()
+                .has_where(Category::children, tagged("php"))
+                .pluck(Category::name)
+                .await?;
+            assert_eq!(parents, ["Root"], "the join condition reads the child");
+            let parents = Category::query()
+                .has_where(Category::children, tagged("go"))
+                .pluck(Category::name)
+                .await?;
+            assert!(
+                parents.is_empty(),
+                "the join condition reads the child, not the later join: {parents:?}"
+            );
+
+            Ok(())
+        })
+        .await
+}
