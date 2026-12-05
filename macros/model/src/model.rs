@@ -631,7 +631,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
                 ::core::result::Result::Ok(Self { #(#decoded),* })
             }
 
-            fn __read_from(&mut self, __laravel_connection: &::std::sync::Arc<str>) {
+            fn read_from(&mut self, __laravel_connection: &::std::sync::Arc<str>) {
                 self.__connection = ::laravel::model::__Connection::__read_from(__laravel_connection);
             }
         }

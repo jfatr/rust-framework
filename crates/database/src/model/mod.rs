@@ -25,6 +25,7 @@ pub mod write;
 use std::any::{Any, TypeId};
 use std::fmt;
 use std::hash::Hash;
+use std::sync::Arc;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -137,13 +138,55 @@ pub trait Model:
     }
 
     /// Returns the connection the model was read from.
+    ///
+    /// Use [`connection_name`](Self::connection_name) instead.
     #[doc(hidden)]
     fn __connection(&self) -> &__Connection;
 
-    /// Calls the model's `without_relations`, for code that only knows `M: Model`.
+    /// Calls the model's `without_relations`.
+    ///
+    /// Use [`without_relations`](Self::without_relations) instead.
     #[doc(hidden)]
     #[must_use]
     fn __without_relations(&self) -> Self;
+
+    /// Returns the name of the connection the model's writes and the queries of its relations run
+    /// on, or `None` when that's the default connection.
+    ///
+    /// That's the connection a query read the model from, or else the one
+    /// `#[model(connection = "..")]` names. A model that serde deserialized, as from a cache or a
+    /// queued job, doesn't know the connection it was read from, so its writes go to the default
+    /// one. Give it back with [`set_connection`](Self::set_connection).
+    fn connection_name(&self) -> Option<&str> {
+        self.__connection().name().or(Self::META.connection)
+    }
+
+    /// Sets the connection the model's writes and the queries of its relations run on, as when a
+    /// query reads the model from the connection `name`.
+    ///
+    /// ```no_run
+    /// use laravel::model::Model;
+    ///
+    /// fn restore<M: Model>(models: &mut [M], connection: Option<&str>) {
+    ///     if let Some(name) = connection {
+    ///         for model in models {
+    ///             model.set_connection(name);
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    fn set_connection(&mut self, name: impl Into<Arc<str>>) {
+        self.read_from(&name.into());
+    }
+
+    /// Copies the model's columns, without any loaded or counted relations.
+    ///
+    /// The model's connection is kept. `#[model]` also gives each model an inherent
+    /// `without_relations()`; this method is the same copy for code that only knows `M: Model`.
+    #[must_use]
+    fn without_relations(&self) -> Self {
+        self.__without_relations()
+    }
 
     /// Sets each column in `values` to a clone of the model's value for [`Replica`], except the
     /// key, the timestamps, and the columns that `except` names.

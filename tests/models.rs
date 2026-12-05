@@ -4,11 +4,11 @@ use std::sync::{Arc, Mutex};
 use laravel::auth::{Access, Authenticatable, RememberToken, UserProvider, policy};
 use laravel::config::database::{ConnectionConfig, Endpoint};
 use laravel::crypt::{Cipher, Encrypted, Encrypter};
-use laravel::db;
+use laravel::db::{self, FromRow};
 use laravel::hash::{Password, PasswordHash};
 use laravel::http::Request;
 use laravel::model::{
-    BelongsTo, BelongsToMany, Draft, Fill, HasMany, Hooks, ModelNotFound, create, model, row, update,
+    BelongsTo, BelongsToMany, Draft, Fill, HasMany, Hooks, Model, ModelNotFound, create, model, row, update,
 };
 use laravel::str::Uuid;
 use laravel::testing::prelude::*;
@@ -558,6 +558,89 @@ async fn is_compares_keys_and_connections() -> laravel::Result<()> {
         let archived = Signup::query().connection("directory").find_or_fail(1).await?;
         assert!(archived.is_not(&taylor), "the same key in another database");
         assert!(archived.is_not(&cached));
+
+        Ok(())
+    })
+    .await
+}
+
+/// A row that holds a model and another column, as a package's query returns.
+struct Listed {
+    signup: Signup,
+    label: db::Value<'static>,
+}
+
+impl FromRow for Listed {
+    fn from_row(row: &db::AnyRow) -> laravel::Result<Self> {
+        Ok(Self {
+            signup: Signup::from_row(row)?,
+            label: row.value("name")?,
+        })
+    }
+
+    fn read_from(&mut self, connection: &Arc<str>) {
+        self.signup.read_from(connection);
+    }
+}
+
+/// Code that only knows `M: Model`, as a package's is.
+fn copy<M: Model>(model: &M) -> (M, Option<String>) {
+    (model.without_relations(), model.connection_name().map(str::to_owned))
+}
+
+#[tokio::test]
+async fn packages_query_models_and_keep_their_connection_through_public_api() -> laravel::Result<()> {
+    let app = app();
+
+    app.scope(async || {
+        create_tables().await?;
+        create!(User {
+            ..register("Taylor", "taylor@laravel.com")
+        })
+        .await?;
+        db::connection("directory")?
+            .schema()
+            .create("users", |table| {
+                table.id();
+                table.string("name");
+            })
+            .await?;
+        db::table("users")
+            .connection("directory")
+            .insert(db::values! { name: "Abigail" })
+            .await?;
+        let names = async || -> laravel::Result<(String, String)> {
+            let app = db::table("users").select(["name"]).first::<String>().await?;
+            let directory = db::table("users")
+                .connection("directory")
+                .select(["name"])
+                .first::<String>()
+                .await?;
+            Ok((app.unwrap_or_default(), directory.unwrap_or_default()))
+        };
+
+        let (taylor, connection) = copy(&Signup::find_or_fail(1).await?);
+        assert_eq!(taylor.name, "Taylor");
+        assert_eq!(connection.as_deref(), Some("app"));
+        assert_eq!(taylor.connection_name(), Some("app"), "the copy keeps the connection");
+
+        let mut listed: Vec<Listed> = db::table("users")
+            .connection("directory")
+            .select(["id", "name"])
+            .get()
+            .await?;
+        let mut listed = listed.remove(0);
+        assert_eq!(listed.label, db::Value::Text(Some("Abigail".into())));
+        assert_eq!(listed.signup.connection_name(), Some("directory"));
+        update!(listed.signup { name: "Archived" }).await?;
+        assert_eq!(names().await?, ("Taylor".to_owned(), "Archived".to_owned()));
+
+        let mut cached: Signup = serde_json::from_value(serde_json::to_value(&listed.signup)?)?;
+        assert_eq!(cached.connection_name(), None, "serde drops the connection");
+        cached.set_connection("directory");
+        assert_eq!(cached.connection_name(), Some("directory"));
+        update!(cached { name: "Restored" }).await?;
+        assert_eq!(names().await?, ("Taylor".to_owned(), "Restored".to_owned()));
 
         Ok(())
     })

@@ -7,7 +7,6 @@ pub use laravel_core::db::callbacks;
 mod connection;
 pub(crate) use laravel_core::db::defaults;
 mod diagnostics;
-#[doc(hidden)]
 pub mod identifier;
 mod literal;
 #[doc(hidden)]

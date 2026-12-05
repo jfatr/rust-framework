@@ -1,7 +1,19 @@
+//! Quoting table and column names, for SQL that the query builder doesn't write.
+
 use super::Driver;
 
 /// Quote an identifier for `driver`, including a schema-qualified one such as `analytics.events`.
 /// Check it with [`is_identifier_path`] first.
+///
+/// Each part is wrapped in the driver's quotes: double quotes on PostgreSQL, and backticks on MySQL,
+/// MariaDB, and SQLite. A quote inside a part is doubled, so a name never becomes SQL syntax.
+///
+/// ```
+/// use laravel::db::Driver;
+/// use laravel::db::identifier::quote;
+///
+/// assert_eq!(quote(Driver::Postgres, "analytics.events"), r#""analytics"."events""#);
+/// ```
 pub fn quote(driver: Driver, identifier: &str) -> String {
     let mut quoted = String::with_capacity(identifier.len() + 2);
     for (index, part) in identifier.split('.').enumerate() {
@@ -85,6 +97,11 @@ pub(crate) fn push_quoted(sql: &mut String, driver: Driver, name: &str) {
     sql.push(quote);
 }
 
+/// Returns whether `table` is a plain identifier, or two joined by a dot as in `analytics.events`.
+///
+/// A plain identifier starts with an ASCII letter or `_`, and has only ASCII letters, digits, and
+/// `_`.
+#[must_use]
 pub fn is_identifier_path(table: &str) -> bool {
     let is_identifier = |part: &str| {
         part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
