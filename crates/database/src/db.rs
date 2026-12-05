@@ -308,6 +308,9 @@ pub use laravel_rust_database_macros::query;
 /// let latest = db::raw!(AssertSqlSafe(format!("{function}(created_at)")));
 /// ```
 ///
+/// To bind values in SQL built at run time, build the fragment with [`Raw::new`] and
+/// [`Raw::push_bind`].
+///
 /// A capture inside SQL quotes is a compile error. So are `?` placeholders and row expansions,
 /// which only `db::query!` accepts, and a run-time `String` without `AssertSqlSafe`:
 ///

@@ -732,6 +732,17 @@ db::table("posts").select([
 ]);
 ```
 
+To bind values in SQL built at runtime, start the fragment with `Raw::new` and append values with `push_bind` and more SQL with `push`. Each value becomes a parameter binding for the active database, so dates, decimals, and JSON keep their types:
+
+```rust
+use laravel::db::{self, Raw, sqlx::AssertSqlSafe};
+
+let column = "depth";
+let limit = 5;
+
+db::table("categories").filter(Raw::new(AssertSqlSafe(format!("{column} + 1 < "))).push_bind(limit));
+```
+
 <a name="inserts"></a>
 ## Inserts
 
