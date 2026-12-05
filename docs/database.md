@@ -823,6 +823,14 @@ The callback runs after the connection is released, so it may query the committe
 
 After-commit callbacks are held in memory, so they are lost if the process stops before they run. For durable follow-up work, [dispatch a queued job](queues.md) instead. Jobs dispatched inside a transaction automatically wait for the commit, and so do [events](events.md#database-transactions), except for listeners marked `at_dispatch`.
 
+To check whether a transaction is open, call `db::in_transaction()` for the default connection, or `in_transaction()` on a connection. Both are `true` only where queries on that connection join the transaction, so a cache can skip rows that a rollback could still undo:
+
+```rust
+if !db::connection("central")?.in_transaction() {
+    // Cache the rows...
+}
+```
+
 <a name="managing-a-transaction-yourself"></a>
 ### Managing a transaction yourself
 
