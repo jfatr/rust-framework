@@ -204,6 +204,39 @@ pub trait Relation<M: Model>: Copy + Send + Sync + 'static {
         RelationCount::new(self.__relation().count(query))
     }
 
+    /// Returns the number of a model's related rows that `query` returns, like
+    /// [`count`](Self::count), for related rows that a query built elsewhere picks, such as a
+    /// package's scope.
+    ///
+    /// The query's filters and joins apply inside the correlated subquery, so a join can't widen
+    /// the count past a parent's related rows. The count replaces its columns, and its order is
+    /// dropped, since a count has a single row. A limit or offset would apply to that row too,
+    /// not to the related rows, so leave them out. The subquery runs on the outer query's
+    /// connection, as part of it.
+    ///
+    /// ```no_run
+    /// # use laravel::model::{HasMany, Relation, model};
+    /// # #[model] pub struct User { pub id: i64, #[has_many] pub posts: HasMany<Post> }
+    /// # #[model] pub struct Post { pub id: i64, pub user_id: i64, pub votes: i64, pub published: bool }
+    /// # async fn example() -> laravel::Result<()> {
+    /// let visible = Post::query().filter(Post::published.eq(true)).order_by(Post::votes.desc());
+    ///
+    /// let users = User::query()
+    ///     .order_by(User::posts.count_using(visible).desc())
+    ///     .get()
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics when `self` isn't a relation method that `#[model]` generated.
+    #[track_caller]
+    fn count_using(self, mut query: Builder<Self::Related>) -> RelationCount {
+        query.select.order_by.clear();
+        RelationCount::new(self.__relation().count(query))
+    }
+
     #[doc(hidden)]
     #[track_caller]
     fn __relation(self) -> &'static dyn AnyRelation<M, Self::Related> {

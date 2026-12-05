@@ -568,6 +568,17 @@ let popular = User::query()
     .await?;
 ```
 
+When the related rows come from a query built elsewhere, such as a package's scope, pass the whole query to `count_using`. Its filters and joins apply inside the count, and its order is dropped. This finds users with at least three published posts:
+
+```rust
+let published = Post::query().filter(Post::published.eq(true));
+
+let authors = User::query()
+    .filter(User::posts.count_using(published).ge(3))
+    .get()
+    .await?;
+```
+
 Because count comparisons return a standard `db::Condition`, you can combine them with `|` or nest them inside `has_where`. These queries find users who have either exactly one post or a `@laravel.com` address, and users who have a post with at least five comments:
 
 ```rust
