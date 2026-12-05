@@ -1091,8 +1091,8 @@ impl<M> Builder<M> {
     }
 
     /// The name of the connection the query runs on, when it resolves, for the models it reads.
-    pub(crate) fn connection_name(&self) -> Option<Arc<str>> {
-        self.on.connection().ok().map(|connection| connection.name().into())
+    pub(crate) fn reading_connection(&self) -> Option<Arc<str>> {
+        self.connection_name().ok().map(Arc::from)
     }
 
     /// Resolve the connection now, so the default connection and scoped overrides at the call site apply.

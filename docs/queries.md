@@ -977,3 +977,16 @@ assert_eq!(sql.text(), r#"select * from "users" where "votes" > $1"#); // On Pos
 ```
 
 Every executed query is also dispatched to your [query listeners](database.md#query-diagnostics).
+
+Code that receives a query it didn't build, such as a package that adds clauses to a query or caches its rows, may read the query's clauses without compiling it. These methods change nothing and run nothing:
+
+```rust
+let query = db::table("users").distinct().order_by("name").limit(10);
+
+assert_eq!(query.connection_name()?, "postgres"); // The default connection of a new application.
+assert!(query.is_distinct());
+assert_eq!(query.orders().len(), 1);
+assert_eq!(query.limit_value(), Some(10));
+```
+
+The other readers are `uses_write_connection`, `wheres`, `joins`, `groups`, `havings`, `offset_value`, `is_locking`, and `is_union`. Model queries have them too.

@@ -5,7 +5,9 @@ use futures_util::TryStreamExt;
 use laravel::Application;
 use laravel::config::Env;
 use laravel::config::database::{ConnectionConfig, Database};
-use laravel::db::{self, AssertSqlSafe, Builder, Connection, DatabaseManager, Direction, Driver, Value, col, values};
+use laravel::db::{
+    self, AssertSqlSafe, Builder, Connection, DatabaseManager, Direction, Driver, JoinType, Value, col, values,
+};
 use laravel::numeric::Decimal;
 use serde_json::json;
 
@@ -1991,6 +1993,115 @@ async fn queries_resolve_a_named_connection_when_they_run() -> laravel::Result<(
         Ok(())
     })
     .await
+}
+
+/// A package that receives a query reads its connection name, resolved as the query would
+/// resolve it when it runs.
+#[tokio::test]
+async fn queries_report_the_connection_they_would_run_on() -> laravel::Result<()> {
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config.database.default = "primary".into();
+            config
+                .database
+                .connections
+                .insert("primary".into(), definition("sqlite::memory:"));
+            config
+                .database
+                .connections
+                .insert("reporting".into(), definition("sqlite::memory:"));
+        })
+        .create();
+
+    app.scope(async || {
+        assert_eq!(db::table("events").connection_name()?, "primary");
+        assert_eq!(
+            db::table("events").connection("reporting").connection_name()?,
+            "reporting"
+        );
+        assert_eq!(
+            db::connection("reporting")?.table("events").connection_name()?,
+            "reporting"
+        );
+        let scoped = db::using_connection("reporting", async { db::table("events").connection_name() }).await?;
+        assert_eq!(scoped, "reporting");
+        assert!(db::table("events").connection("archive").connection_name().is_err());
+        Ok(())
+    })
+    .await
+}
+
+#[test]
+fn queries_report_their_clauses() {
+    let empty = sqlite().table("users");
+    assert!(!empty.uses_write_connection());
+    assert!(!empty.is_distinct());
+    assert!(empty.wheres().is_empty());
+    assert!(empty.joins().is_empty());
+    assert!(empty.groups().is_empty());
+    assert!(empty.havings().is_empty());
+    assert!(empty.orders().is_empty());
+    assert_eq!((empty.limit_value(), empty.offset_value()), (None, None));
+    assert!(!empty.is_locking());
+    assert!(!empty.is_union());
+    assert_eq!(empty.connection_name().unwrap(), "on-demand");
+
+    let query = sqlite()
+        .table("users")
+        .use_write_connection()
+        .distinct()
+        .join("contacts", col("contacts.user_id").eq(col("users.id")))
+        .left_join("teams", col("teams.id").eq(col("users.team_id")))
+        .cross_join("colors")
+        .right_join("roles as r", col("r.id").eq(col("users.role_id")))
+        .filter(col("users.active").eq(true))
+        .filter(col("users.votes").gt(1))
+        .group_by(["users.team_id"])
+        .having(col("users.votes").count().gt(1))
+        .order_by("users.name")
+        .order_by(col("users.id").desc())
+        .for_page(3, 10)
+        .shared_lock();
+    assert!(query.uses_write_connection());
+    assert!(query.is_distinct());
+    let joins: Vec<_> = query
+        .joins()
+        .iter()
+        .map(|join| (join.join_type(), join.condition().is_some()))
+        .collect();
+    assert_eq!(
+        joins,
+        [
+            (JoinType::Inner, true),
+            (JoinType::Left, true),
+            (JoinType::Cross, false),
+            (JoinType::Right, true)
+        ]
+    );
+    for (join, table) in query
+        .joins()
+        .iter()
+        .zip(["`contacts`", "`teams`", "`colors`", "`roles` as `r`"])
+    {
+        assert_sql(
+            &sqlite().table(join.source().clone()),
+            &format!("select * from {table}"),
+            &[],
+        );
+    }
+    assert_eq!(query.wheres().len(), 2);
+    assert_eq!(query.groups().len(), 1);
+    assert_eq!(query.havings().len(), 1);
+    assert_eq!(query.orders().len(), 2);
+    assert_eq!((query.limit_value(), query.offset_value()), (Some(10), Some(20)));
+    assert!(query.is_locking());
+    assert!(!query.is_union());
+
+    let union = db::union([sqlite().table("users"), sqlite().table("admins")]);
+    assert!(union.is_union());
+    assert!(db::union_all([sqlite().table("users")]).is_union());
+    assert!(!db::table(db::sub(union, "people")).is_union());
 }
 
 #[cfg(feature = "database-postgres")]
