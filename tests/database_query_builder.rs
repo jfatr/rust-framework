@@ -1962,6 +1962,28 @@ async fn query_builder_runs_on_sqlite() -> laravel::Result<()> {
 }
 
 #[tokio::test]
+async fn sqlite_binds_up_to_the_drivers_parameter_limit() -> laravel::Result<()> {
+    let db = sqlite();
+    db.schema()
+        .create("visits", |table| {
+            table.id();
+        })
+        .await?;
+    let limit = db.driver().max_bind_parameters();
+    let ids = |count: usize| (1..=count).map(|id| id as i64).collect::<Vec<_>>();
+
+    assert_eq!(db.table("visits").filter(col("id").is_in(ids(limit))).count().await?, 0);
+    assert!(
+        db.table("visits")
+            .filter(col("id").is_in(ids(limit + 1)))
+            .count()
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn sqlite_truncation_resets_only_the_target_tables_sequence() -> laravel::Result<()> {
     let db = sqlite();
     db.schema()
