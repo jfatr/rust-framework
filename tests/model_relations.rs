@@ -538,6 +538,31 @@ async fn a_relations_count_filters_and_orders_as_a_condition() -> laravel::Resul
 }
 
 #[tokio::test]
+async fn a_self_relations_subquery_leaves_a_nested_query_of_its_table_alone() -> laravel::Result<()> {
+    app()
+        .scope(async || {
+            seed().await?;
+            // Category 3 is the newest, so Root's only child, category 2, isn't. The nested query
+            // reads `categories` itself, so its columns name its own rows, not the counted child.
+            let newest = || db::table("categories").select([db::col("categories.id").max()]);
+
+            let parents = Category::query()
+                .filter(Category::children.count_where(Category::id.lt(newest())).eq(1))
+                .pluck(Category::name)
+                .await?;
+            assert_eq!(parents, ["Root"], "a count's nested query reads its own rows");
+            let parents = Category::query()
+                .has_where(Category::children, Category::id.lt(newest()))
+                .pluck(Category::name)
+                .await?;
+            assert_eq!(parents, ["Root"], "an exists' nested query reads its own rows");
+
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn with_sum_max_min_avg_and_exists_put_each_value_in_the_relation_field() -> laravel::Result<()> {
     app()
         .scope(async || {
