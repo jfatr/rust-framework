@@ -454,6 +454,90 @@ fn raw_fragments_number_postgres_placeholders_in_order() {
     );
 }
 
+fn depth_below(limit: i64) -> db::Raw {
+    let column = "depth";
+    db::Raw::new(AssertSqlSafe(format!("{column} + 1 < "))).push_bind(limit)
+}
+
+#[test]
+fn runtime_raw_fragments_bind_their_values() {
+    assert_sql(
+        &sqlite()
+            .table("categories")
+            .filter(col("tenant").eq("acme"))
+            .filter(depth_below(5).push(" and path like ").push_bind("1/%")),
+        r#"select * from `categories` where `tenant` = ? and (depth + 1 < ? and path like ?)"#,
+        &[text("acme"), value(5_i64), text("1/%")],
+    );
+}
+
+#[cfg(feature = "database-postgres")]
+#[test]
+fn runtime_raw_fragments_number_postgres_placeholders_in_order() {
+    let query = postgres()
+        .table("categories")
+        .select((col("id"), db::Raw::new("depth + ").push_bind(1_i64).alias("next")))
+        .filter(col("tenant").eq("acme"))
+        .filter(
+            depth_below(5)
+                .push(AssertSqlSafe(" and tags ? 'root' and path like "))
+                .push_bind("1/%"),
+        )
+        .filter(col("active").eq(true));
+
+    assert_sql(
+        &query,
+        r#"select "id", depth + $1 as "next" from "categories" where "tenant" = $2 and (depth + 1 < $3 and tags ? 'root' and path like $4) and "active" = $5"#,
+        &[value(1_i64), text("acme"), value(5_i64), text("1/%"), value(true)],
+    );
+}
+
+#[tokio::test]
+async fn runtime_raw_fragments_bind_dates_decimals_and_json_on_sqlite() -> laravel::Result<()> {
+    use laravel::time::civil::Date;
+
+    let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(definition("sqlite::memory:"))?;
+    connection
+        .query("CREATE TABLE releases (name TEXT NOT NULL, shipped_on DATE NOT NULL, price TEXT NOT NULL, meta TEXT NOT NULL)")
+        .statement()
+        .await?;
+    let shipped_on: Date = "2026-11-15".parse().unwrap();
+    let price: Decimal = "19.90".parse().unwrap();
+    let meta = json!({ "channel": "stable", "tags": ["lts"] });
+    let releases = || connection.table("releases");
+    releases()
+        .insert(values! { name: "v1", shipped_on: shipped_on, price: &price, meta: &meta })
+        .await?;
+    releases()
+        .insert(values! { name: "v2", shipped_on: shipped_on.tomorrow().unwrap(), price: "5", meta: json!({}) })
+        .await?;
+
+    let matching = |raw: db::Raw| releases().filter(raw).pluck::<String>("name");
+    assert_eq!(
+        matching(db::Raw::new("shipped_on = ").push_bind(shipped_on)).await?,
+        ["v1"]
+    );
+    assert_eq!(matching(db::Raw::new("price = ").push_bind(&price)).await?, ["v1"]);
+    assert_eq!(matching(db::Raw::new("meta = ").push_bind(&meta)).await?, ["v1"]);
+
+    let v1 = || releases().filter(col("name").eq("v1"));
+    let next_day = db::Raw::new("date(").push_bind(shipped_on).push(", '+1 day')");
+    assert_eq!(v1().value::<Date>(next_day).await?, shipped_on.tomorrow().ok());
+    let price_or_column = db::Raw::new("coalesce(").push_bind(&price).push(", price)");
+    assert_eq!(v1().value::<Decimal>(price_or_column).await?, Some(price));
+    let merged = db::Raw::new("json_set(")
+        .push_bind(&meta)
+        .push(", '$.size', ")
+        .push_bind(3_i64)
+        .push(")");
+    assert_eq!(
+        v1().value::<serde_json::Value>(merged).await?,
+        Some(json!({ "channel": "stable", "tags": ["lts"], "size": 3 }))
+    );
+
+    Ok(())
+}
+
 #[test]
 fn offsets_without_limits_and_pages_compile_for_sqlite() {
     assert_sql(

@@ -1509,6 +1509,43 @@ pub(crate) enum RawPart {
 }
 
 impl Raw {
+    /// Start raw SQL that's built at run time, such as by a package that writes SQL the builder
+    /// doesn't model. Append bound values with [`push_bind`](Self::push_bind) and more SQL with
+    /// [`push`](Self::push).
+    ///
+    /// The SQL must implement [`SqlSafeStr`](crate::db::SqlSafeStr), so wrap a run-time `String` in
+    /// [`AssertSqlSafe`](crate::db::AssertSqlSafe) after checking that it holds no untrusted
+    /// input. The builder copies the SQL as written, so it may use PostgreSQL's `?` operators, and
+    /// writes the driver's placeholder for each bound value where it appears. PostgreSQL's `$n`
+    /// numbers follow the order of the whole compiled statement, so a raw fragment written before a
+    /// filter takes the lower number:
+    ///
+    /// ```
+    /// use laravel::db::{self, AssertSqlSafe, Raw};
+    ///
+    /// let column = "depth";
+    /// let limit = 5;
+    /// let query = db::table("categories")
+    ///     .filter(Raw::new(AssertSqlSafe(format!("{column} + 1 < "))).push_bind(limit));
+    /// ```
+    pub fn new(sql: impl SqlSafeStr) -> Self {
+        Self::__verbatim(sql.into_sql_str())
+    }
+
+    /// Append SQL, copied as written.
+    #[must_use]
+    pub fn push(mut self, sql: impl SqlSafeStr) -> Self {
+        self.parts.push(RawPart::Sql(sql.into_sql_str()));
+        self
+    }
+
+    /// Append a placeholder that binds `value`, such as a date, a decimal, or JSON.
+    #[must_use]
+    pub fn push_bind<'a>(mut self, value: impl Into<Value<'a>>) -> Self {
+        self.__value(value);
+        self
+    }
+
     /// Select this SQL under a name.
     pub fn alias(self, alias: impl Into<String>) -> Selection {
         Expr::from(self).alias(alias)
