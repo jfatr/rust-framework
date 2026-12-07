@@ -86,6 +86,30 @@ You may also set SQLite's [`journal_mode`](https://www.sqlite.org/pragma.html#pr
 DATABASE_URL=sqlite://storage/app/database.sqlite?mode=rwc&journal_mode=wal&synchronous=normal
 ```
 
+<a name="sqlite-transaction-mode"></a>
+#### Transaction mode
+
+By default, SQLite begins a transaction deferred: it takes no lock until the transaction first reads or writes. Under the `wal` journal mode, which file databases use by default, a transaction that reads and then writes fails at once, without waiting for `busy_timeout`, when another connection wrote in between. The `transaction_mode` option begins each transaction with `BEGIN IMMEDIATE` (or `BEGIN EXCLUSIVE`) instead, so it takes the write lock up front and a concurrent writer waits behind `busy_timeout`:
+
+```ini
+DATABASE_URL=sqlite://storage/app/database.sqlite?mode=rwc&busy_timeout=5000&transaction_mode=immediate
+```
+
+The accepted values are `deferred` (the default), `immediate`, and `exclusive`. For a connection defined in code, set it on `SqliteOptions`:
+
+```rust
+use laravel::config::database::{ConnectionConfig, SqliteOptions, SqliteTransactionMode};
+
+let config = ConnectionConfig::sqlite(
+    SqliteOptions::new()
+        .filename("storage/app/database.sqlite")
+        .create_if_missing(true)
+        .transaction_mode(SqliteTransactionMode::Immediate),
+);
+```
+
+The mode applies to every transaction on the connection, including those that only read, so read-only transactions also wait for one another's writes. Savepoints inside a transaction are unaffected. If read-only transactions should stay deferred, define a second connection to the same file without the option.
+
 <a name="defining-more-connections"></a>
 ### Defining more connections
 
@@ -790,6 +814,8 @@ db::transaction_with_attempts(3, async |tx| {
 })
 .await?;
 ```
+
+On SQLite, a transaction that reads and then writes can also fail when another connection wrote in between. Retrying handles it, or you may begin the connection's transactions in the [`immediate` transaction mode](#sqlite-transaction-mode) so they wait for the lock instead.
 
 Each attempt runs a fresh copy of the closure, so the closure must be `Clone`. It may borrow your variables, but not change them. Other errors (like a constraint violation) don't retry. Keep side effects that can't run twice, including sending an email, out of the closure, and register them as [after-commit work](#after-commit-work-from-business-logic) instead.
 

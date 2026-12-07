@@ -678,7 +678,8 @@ impl Locked {
             Lifecycle::Begin => {
                 let total = base + depth;
                 if total == 0 {
-                    ("BEGIN".into(), "BEGIN".into())
+                    let begin = self.physical.connection.begin_sql();
+                    (begin.into(), begin.into())
                 } else {
                     let s = format!("SAVEPOINT laravel_savepoint_{total}");
                     (s.clone(), s)
@@ -734,6 +735,13 @@ impl Locked {
             }
         }
 
+        // An immediate or exclusive `BEGIN` waits for SQLite's write lock, so explain its busy error.
+        let result = match (command, result) {
+            (Lifecycle::Begin, Err(error)) if exec_sql.starts_with("BEGIN ") => {
+                Err(super::query::explain_busy(driver, error, super::query::Waiting::Begin))
+            }
+            (_, result) => result,
+        };
         result.map(|()| QueryInfo {
             connection: entry.name.clone(),
             driver,

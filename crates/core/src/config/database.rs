@@ -944,6 +944,49 @@ impl FromStr for SqliteSynchronous {
     }
 }
 
+/// How SQLite begins a transaction: Laravel's `transaction_mode` option.
+///
+/// `Deferred` (the default) takes no lock until the transaction first reads or writes. Under `WAL`,
+/// a deferred transaction that reads and then writes fails with `SQLITE_BUSY_SNAPSHOT` when another
+/// connection wrote in between. `Immediate` and `Exclusive` take the write lock when the transaction
+/// begins, so a concurrent writer waits behind `busy_timeout` instead.
+#[cfg(feature = "database-sqlite")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SqliteTransactionMode {
+    #[default]
+    Deferred,
+    Immediate,
+    Exclusive,
+}
+
+#[cfg(feature = "database-sqlite")]
+impl SqliteTransactionMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deferred => "DEFERRED",
+            Self::Immediate => "IMMEDIATE",
+            Self::Exclusive => "EXCLUSIVE",
+        }
+    }
+}
+
+#[cfg(feature = "database-sqlite")]
+impl FromStr for SqliteTransactionMode {
+    type Err = crate::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "deferred" => Ok(Self::Deferred),
+            "immediate" => Ok(Self::Immediate),
+            "exclusive" => Ok(Self::Exclusive),
+            _ => Err(crate::error::fail(format!(
+                "unknown value {value:?} for `transaction_mode`"
+            ))),
+        }
+    }
+}
+
 /// Connection options for SQLite.
 #[cfg(feature = "database-sqlite")]
 #[derive(Clone, Debug)]
@@ -967,6 +1010,8 @@ pub struct SqliteOptions {
     pub busy_timeout: ExactDuration,
     /// Whether `PRAGMA foreign_keys` is enforced on open. Defaults to `true`.
     pub foreign_keys: bool,
+    /// How each root transaction begins. Defaults to [`SqliteTransactionMode::Deferred`].
+    pub transaction_mode: SqliteTransactionMode,
     /// Maximum prepared statements cached per physical connection. Defaults to `100`.
     pub statement_cache_capacity: usize,
 }
@@ -993,6 +1038,7 @@ impl SqliteOptions {
             synchronous: None,
             busy_timeout: ExactDuration::new(Duration::from_secs(5)),
             foreign_keys: true,
+            transaction_mode: SqliteTransactionMode::Deferred,
             statement_cache_capacity: 100,
         }
     }
@@ -1052,6 +1098,13 @@ impl SqliteOptions {
     #[must_use]
     pub const fn foreign_keys(mut self, enabled: bool) -> Self {
         self.foreign_keys = enabled;
+        self
+    }
+
+    /// Begins each root transaction with `BEGIN IMMEDIATE` or `BEGIN EXCLUSIVE` instead of a deferred `BEGIN`.
+    #[must_use]
+    pub const fn transaction_mode(mut self, mode: SqliteTransactionMode) -> Self {
+        self.transaction_mode = mode;
         self
     }
 

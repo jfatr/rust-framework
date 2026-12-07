@@ -56,6 +56,8 @@ pub(crate) struct Pool {
     test_pinned: bool,
     pg_checkout_savepoint: bool,
     sqlite_in_memory: bool,
+    /// The statement that begins a root transaction: `BEGIN`, or SQLite's `BEGIN IMMEDIATE` / `BEGIN EXCLUSIVE`.
+    begin_sql: &'static str,
     permits: Arc<Semaphore>,
     state: Mutex<PoolState>,
     drained: Notify,
@@ -77,6 +79,7 @@ impl Pool {
             matches!(&options, DriverOptions::Sqlite(sqlite) if sqlite.in_memory && !sqlite.shared_cache);
         #[cfg(not(feature = "database-sqlite"))]
         let sqlite_in_memory = false;
+        let begin_sql = begin_sql(&options);
         let pool = Arc::new(Self {
             options,
             init_sql,
@@ -86,6 +89,7 @@ impl Pool {
             test_pinned,
             pg_checkout_savepoint,
             sqlite_in_memory,
+            begin_sql,
             permits: Arc::new(Semaphore::new(max_connections as usize)),
             state: Mutex::new(PoolState {
                 idle: Vec::new(),
@@ -326,6 +330,20 @@ impl Pool {
     }
 }
 
+fn begin_sql(options: &DriverOptions) -> &'static str {
+    #[cfg(feature = "database-sqlite")]
+    if let DriverOptions::Sqlite(sqlite) = options {
+        use crate::config::database::SqliteTransactionMode;
+        return match sqlite.transaction_mode {
+            SqliteTransactionMode::Deferred => "BEGIN",
+            SqliteTransactionMode::Immediate => "BEGIN IMMEDIATE",
+            SqliteTransactionMode::Exclusive => "BEGIN EXCLUSIVE",
+        };
+    }
+    let _ = options;
+    "BEGIN"
+}
+
 async fn reap_idle(pool: Weak<Pool>) {
     loop {
         let interval = {
@@ -409,6 +427,11 @@ impl Lease {
         } else {
             self.close_on_drop();
         }
+    }
+
+    /// The statement that begins a root transaction on this connection.
+    pub(crate) fn begin_sql(&self) -> &'static str {
+        self.pool.begin_sql
     }
 
     /// Number of ambient transaction levels opened by the pool itself (`1` for a pinned test connection, `0` otherwise).

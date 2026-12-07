@@ -1054,6 +1054,7 @@ fn pooled_error(info: &QueryInfo, error: DatabaseError) -> crate::Error {
 pub(super) enum Waiting {
     Pooled { in_transaction: bool },
     Transaction,
+    Begin,
 }
 
 pub(super) fn explain_busy(driver: Driver, error: crate::Error, waiting: Waiting) -> crate::Error {
@@ -1076,13 +1077,19 @@ pub(super) fn explain_busy(driver: Driver, error: crate::Error, waiting: Waiting
         }
         Waiting::Pooled { in_transaction: true } => {
             "the SQLite database is locked by another write. This task has a transaction open, and SQLite allows \
-             one writer, so once that transaction has written, a write on another connection to the same database \
-             waits for it until the busy timeout. Run the write in the transaction, or after it"
+             one writer, so once that transaction has written, or if it began in the `immediate` or `exclusive` \
+             transaction mode, a write on another connection to the same database waits for it until the busy \
+             timeout. Run the write in the transaction, or after it"
         }
         Waiting::Pooled { in_transaction: false } => {
             "the SQLite database is locked by another connection's write, and the busy timeout passed. If this task \
-             began a transaction with `begin` and has written in it, run this query inside `tx.scope` or through \
-             `tx`, because a query beside the transaction waits for it"
+             began a transaction with `begin` and has written in it, or began it in the `immediate` or `exclusive` \
+             transaction mode, run this query inside `tx.scope` or through `tx`, because a query beside the \
+             transaction waits for it"
+        }
+        Waiting::Begin => {
+            "another connection holds the SQLite database's write lock, and the busy timeout passed, so this \
+             transaction couldn't begin in the `immediate` or `exclusive` transaction mode"
         }
         Waiting::Transaction => {
             "the SQLite database is locked by another connection's write, and the busy timeout passed, so this \

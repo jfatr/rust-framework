@@ -383,6 +383,7 @@ pub(crate) fn parse_sqlite_url(raw: &str) -> Result<SqliteOptions> {
                 },
                 "journal_mode" => options.journal_mode = Some(value.parse()?),
                 "synchronous" => options.synchronous = Some(value.parse()?),
+                "transaction_mode" => options.transaction_mode = value.parse()?,
                 "busy_timeout" => {
                     let millis: u64 = value
                         .parse()

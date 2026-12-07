@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use laravel::config::Env;
-use laravel::config::database::{ConnectionConfig, Database, Endpoint, Host, Source};
+use laravel::config::database::{
+    ConnectionConfig, Database, Endpoint, Host, Source, SqliteOptions, SqliteTransactionMode,
+};
 use laravel::db::{DatabaseManager, Driver};
 
 fn manager() -> DatabaseManager {
@@ -92,6 +94,201 @@ async fn sqlite_urls_accept_journal_mode_synchronous_and_busy_timeout() -> larav
             .await
             .contains("journal_mode")
     );
+    Ok(())
+}
+
+/// A WAL database with one row, `counters.value = 0`, and a URL to it that appends `options`.
+async fn wal_counter(directory: &std::path::Path) -> laravel::Result<impl Fn(&str) -> String + use<>> {
+    let path = directory.join("app.sqlite");
+    let url = move |options: &str| format!("sqlite://{}?mode=rwc&journal_mode=wal{options}", path.display());
+    let setup = manager().connect(ConnectionConfig::new(url("")))?;
+    setup
+        .query("CREATE TABLE counters (id INTEGER PRIMARY KEY, value INTEGER NOT NULL)")
+        .statement()
+        .await?;
+    setup.query("INSERT INTO counters VALUES (1, 0)").insert().await?;
+    Ok(url)
+}
+
+#[tokio::test]
+async fn deferred_sqlite_transactions_that_read_then_write_fail_after_a_concurrent_write() -> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let url = wal_counter(directory.path()).await?;
+    let connection = manager().connect(ConnectionConfig::new(url("&busy_timeout=5000")))?;
+    let other = manager().connect(ConnectionConfig::new(url("&busy_timeout=5000")))?;
+
+    let mut tx = connection.begin().await?;
+    let read = tx
+        .query("SELECT value FROM counters WHERE id = 1")
+        .scalar::<i64>()
+        .await?;
+    other
+        .query("UPDATE counters SET value = value + 1 WHERE id = 1")
+        .update()
+        .await?;
+
+    // SQLITE_BUSY_SNAPSHOT fails at once, without waiting for the busy timeout.
+    let error = tx
+        .query("UPDATE counters SET value = ? WHERE id = 1")
+        .bind(read.unwrap() + 1)
+        .update()
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with("another connection wrote to the SQLite database"),
+        "{error}"
+    );
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn immediate_sqlite_transactions_wait_for_a_concurrent_writer_instead_of_failing() -> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let url = wal_counter(directory.path()).await?;
+    let config = ConnectionConfig::new(url("&busy_timeout=5000&transaction_mode=immediate"));
+    let manager = manager();
+    let first = manager.connect(config.clone())?;
+    let second = manager.connect(config)?;
+    let queries = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let queries = std::sync::Arc::clone(&queries);
+        manager.listen(move |query| queries.lock().unwrap().push(query.sql.clone()));
+    }
+
+    // The first transaction reads the counter and holds the write lock while the second tries to begin.
+    let mut tx = first.begin().await?;
+    let read = tx
+        .query("SELECT value FROM counters WHERE id = 1")
+        .scalar::<i64>()
+        .await?
+        .unwrap();
+    let increment = tokio::spawn(async move {
+        let mut tx = second.begin().await?;
+        let read = tx
+            .query("SELECT value FROM counters WHERE id = 1")
+            .scalar::<i64>()
+            .await?
+            .unwrap();
+        tx.query("UPDATE counters SET value = ? WHERE id = 1")
+            .bind(read + 1)
+            .update()
+            .await?;
+        tx.commit().await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !increment.is_finished(),
+        "the second transaction began while the first held the lock"
+    );
+    tx.query("UPDATE counters SET value = ? WHERE id = 1")
+        .bind(read + 1)
+        .update()
+        .await?;
+    tx.commit().await?;
+    increment.await.unwrap()?;
+
+    assert_eq!(
+        first
+            .query("SELECT value FROM counters WHERE id = 1")
+            .scalar::<i64>()
+            .await?,
+        Some(2)
+    );
+    let begins = queries
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|sql| sql.starts_with("BEGIN"))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(begins, ["BEGIN IMMEDIATE", "BEGIN IMMEDIATE"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_transaction_mode_comes_from_the_url_or_typed_options() -> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let url = wal_counter(directory.path()).await?;
+    let path = directory.path().join("app.sqlite");
+    let writer = manager().connect(ConnectionConfig::new(url("&busy_timeout=50")))?;
+
+    // Whether beginning a transaction (without reading or writing) takes SQLite's write lock.
+    let takes_the_lock = async |config: ConnectionConfig| -> laravel::Result<bool> {
+        let connection = manager().connect(config)?;
+        let tx = connection.begin().await?;
+        let blocked = writer
+            .query("UPDATE counters SET value = value WHERE id = 1")
+            .update()
+            .await
+            .is_err();
+        tx.rollback().await?;
+        Ok(blocked)
+    };
+    assert!(!takes_the_lock(ConnectionConfig::new(url(""))).await?);
+    assert!(!takes_the_lock(ConnectionConfig::new(url("&transaction_mode=deferred"))).await?);
+    assert!(takes_the_lock(ConnectionConfig::new(url("&transaction_mode=immediate"))).await?);
+    assert!(takes_the_lock(ConnectionConfig::new(url("&transaction_mode=EXCLUSIVE"))).await?);
+    let typed = SqliteOptions::new().filename(&path);
+    assert!(!takes_the_lock(ConnectionConfig::sqlite(typed.clone())).await?);
+    assert!(
+        takes_the_lock(ConnectionConfig::sqlite(
+            typed.clone().transaction_mode(SqliteTransactionMode::Immediate)
+        ))
+        .await?
+    );
+
+    // Savepoints still begin as before inside an immediate transaction.
+    let connection = manager().connect(ConnectionConfig::new(url("&transaction_mode=immediate")))?;
+    let mut tx = connection.begin().await?;
+    let mut nested = tx.begin().await?;
+    nested
+        .query("UPDATE counters SET value = 7 WHERE id = 1")
+        .update()
+        .await?;
+    nested.rollback().await?;
+    tx.commit().await?;
+    assert_eq!(
+        connection
+            .query("SELECT value FROM counters WHERE id = 1")
+            .scalar::<i64>()
+            .await?,
+        Some(0)
+    );
+
+    let error = manager()
+        .connect(ConnectionConfig::new("sqlite::memory:?transaction_mode=eventually"))?
+        .query("SELECT 1")
+        .select()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(r#"unknown value "eventually" for `transaction_mode`"#),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_immediate_begin_that_waits_past_the_busy_timeout_explains_the_lock() -> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let url = wal_counter(directory.path()).await?;
+    let holder = manager().connect(ConnectionConfig::new(url("&transaction_mode=immediate")))?;
+    let waiter = manager().connect(ConnectionConfig::new(url(
+        "&busy_timeout=50&transaction_mode=immediate",
+    )))?;
+
+    let tx = holder.begin().await?;
+    let error = waiter.begin().await.unwrap_err().to_string();
+    assert!(
+        error.contains("so this transaction couldn't begin in the `immediate` or `exclusive` transaction mode"),
+        "{error}"
+    );
+    tx.rollback().await?;
+    waiter.begin().await?.rollback().await?;
     Ok(())
 }
 
