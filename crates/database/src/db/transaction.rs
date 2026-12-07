@@ -733,6 +733,10 @@ impl Locked {
             if self.physical.depth == 0 {
                 self.physical.connection.mark_clean();
             }
+        } else if answered && command == Lifecycle::Begin && base + depth == 0 {
+            // The database rejected the root `BEGIN`, such as an immediate one that timed out on SQLite's
+            // write lock: no transaction opened, so the connection can go back to the pool.
+            self.physical.connection.mark_clean();
         }
 
         // An immediate or exclusive `BEGIN` waits for SQLite's write lock, so explain its busy error.

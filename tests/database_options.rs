@@ -540,3 +540,50 @@ async fn mysql_replicas_and_writer_follow_the_environment() -> laravel::Result<(
     let url = std::env::var("LARAVEL_TEST_MYSQL_URL")?;
     replicas_and_writer_follow_the_environment(&url, "information_schema", "SELECT DATABASE()").await
 }
+
+#[tokio::test]
+async fn sqlite_immediate_begin_rejected_by_a_shared_cache_lock_does_not_claim_the_busy_timeout_passed()
+-> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let url = wal_counter(directory.path()).await?;
+    let config = ConnectionConfig::new(url("&cache=shared&busy_timeout=2000&transaction_mode=immediate"));
+    let holder = manager().connect(config.clone())?;
+    let waiter = manager().connect(config)?;
+
+    let tx = holder.begin().await?;
+    let error = waiter.begin().await.unwrap_err().to_string();
+    tx.rollback().await?;
+    assert!(
+        error.contains("the SQLite database is locked within its shared cache"),
+        "{error}"
+    );
+    assert!(!error.contains("the busy timeout passed"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_immediate_begin_rejected_by_the_write_lock_keeps_the_pooled_connection() -> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let url = wal_counter(directory.path()).await?;
+    let holder = manager().connect(ConnectionConfig::new(url("&transaction_mode=immediate")))?;
+    let waiter = manager()
+        .connect(ConnectionConfig::new(url("&busy_timeout=50&transaction_mode=immediate")).max_connections(1))?;
+    waiter
+        .query("CREATE TEMP TABLE scratch (value INTEGER)")
+        .statement()
+        .await?;
+    assert_eq!(
+        waiter.query("SELECT count(*) FROM scratch").scalar::<i64>().await?,
+        Some(0)
+    );
+
+    let tx = holder.begin().await?;
+    assert!(waiter.begin().await.is_err());
+    tx.rollback().await?;
+
+    assert_eq!(
+        waiter.query("SELECT count(*) FROM scratch").scalar::<i64>().await?,
+        Some(0)
+    );
+    Ok(())
+}

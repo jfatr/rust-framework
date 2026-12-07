@@ -950,6 +950,8 @@ impl FromStr for SqliteSynchronous {
 /// a deferred transaction that reads and then writes fails with `SQLITE_BUSY_SNAPSHOT` when another
 /// connection wrote in between. `Immediate` and `Exclusive` take the write lock when the transaction
 /// begins, so a concurrent writer waits behind `busy_timeout` instead.
+/// Between connections that share a cache (`cache=shared`), SQLite returns the lock at once instead of waiting
+/// for `busy_timeout`.
 #[cfg(feature = "database-sqlite")]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SqliteTransactionMode {

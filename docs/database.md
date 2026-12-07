@@ -108,7 +108,7 @@ let config = ConnectionConfig::sqlite(
 );
 ```
 
-The mode applies to every transaction on the connection, including those that only read, so read-only transactions also wait for one another's writes. Savepoints inside a transaction are unaffected. If read-only transactions should stay deferred, define a second connection to the same file without the option.
+The mode applies to every transaction on the connection, including those that only read, so read-only transactions also wait for one another's writes. Savepoints inside a transaction are unaffected. If read-only transactions should stay deferred, define a second connection to the same file without the option. Between connections that share a cache (`cache=shared`), SQLite returns the lock at once instead of waiting for `busy_timeout`.
 
 <a name="defining-more-connections"></a>
 ### Defining more connections

@@ -18,7 +18,7 @@ use crate::{Error, Result};
 
 #[cfg(any(feature = "database-mysql", feature = "database-sqlite"))]
 use super::driver::LastInsertId;
-use super::driver::{DatabaseError, DriverConn, DriverResult};
+use super::driver::{DatabaseError, DriverConn, DriverResult, ErrorKind};
 use super::pools::Lease;
 use super::routing::RoutingState;
 use super::transaction::{Holder, Locked, Pinned};
@@ -1070,10 +1070,20 @@ pub(super) fn explain_busy(driver: Driver, error: crate::Error, waiting: Waiting
         .and_then(DatabaseError::as_server_error)
         .and_then(|server| server.code.as_deref())
         .is_some_and(|code| code == "517");
+    // SQLITE_LOCKED: a lock in a shared cache, or one this connection holds, which SQLite returns at once.
+    let locked = error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error)
+        .is_some_and(|server| server.kind == ErrorKind::Locked);
     let message = match waiting {
         _ if snapshot => {
             "another connection wrote to the SQLite database after this transaction read it, so this transaction \
              can't write. Retry the transaction, such as with `transaction_with_attempts`"
+        }
+        _ if locked => {
+            "the SQLite database is locked within its shared cache (`cache=shared`) or by a statement still running \
+             on this connection. SQLite returns this lock at once, without waiting for the busy timeout. Retry the \
+             transaction, such as with `transaction_with_attempts`, or open the database without `cache=shared`"
         }
         Waiting::Pooled { in_transaction: true } => {
             "the SQLite database is locked by another write. This task has a transaction open, and SQLite allows \
