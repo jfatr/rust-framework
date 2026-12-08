@@ -33,6 +33,7 @@ use crate::config::database::PostgresOptions;
 use crate::config::database::Source;
 #[cfg(feature = "database-sqlite")]
 use crate::config::database::SqliteOptions;
+use crate::db::Driver;
 use crate::db::driver::{DatabaseError, DriverOptions};
 use crate::db::pools::Mode;
 use crate::db::seeders::{self, __Seeder};
@@ -217,8 +218,9 @@ fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> u64 {
 
 /// Claim the slot in the test's transaction: read which seeders seeded it, then delete its
 /// fingerprint row. Returns `None` without a matching row, or when the database reports that it or
-/// the table doesn't exist, so the slot needs rebuilding. Errors reaching the server, such as a
-/// timeout, are the test's to report.
+/// the table doesn't exist, so the slot needs rebuilding. Every other error, such as a timeout
+/// waiting for a lock the previous test's connection still holds, is the test's to report, and
+/// leaves the slot as it is.
 async fn claim(connection: &Connection, fingerprint: &str) -> Result<Option<BTreeSet<String>>> {
     let seeded = crate::db::query!(
         connection,
@@ -232,7 +234,7 @@ async fn claim(connection: &Connection, fingerprint: &str) -> Result<Option<BTre
         Err(error)
             if error
                 .downcast_ref::<DatabaseError>()
-                .is_some_and(|error| error.as_server_error().is_some()) =>
+                .is_some_and(|error| is_missing(error, connection.driver())) =>
         {
             return Ok(None);
         }
@@ -252,6 +254,15 @@ async fn claim(connection: &Connection, fingerprint: &str) -> Result<Option<BTre
             .map(str::to_owned)
             .collect()
     }))
+}
+
+/// Whether `error` says the slot's database or its fingerprint table doesn't exist.
+fn is_missing(error: &DatabaseError, driver: Driver) -> bool {
+    #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+    if error.is_missing_database(driver) {
+        return true;
+    }
+    error.is_missing_table(driver)
 }
 
 /// Rebuild the slot's database from the schema dump and the migrations, creating it if it doesn't

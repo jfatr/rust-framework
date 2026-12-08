@@ -448,3 +448,173 @@ fn on_sqlite_writes_outside_the_transaction_join_the_tests_transaction() -> lara
         Ok(())
     })
 }
+
+#[test]
+fn a_tests_transaction_waits_for_the_previous_tests_write_to_its_database() -> laravel::Result<()> {
+    let root = TempDir::new("refresh-immediate");
+    let url = format!("{}?busy_timeout=5000", sqlite(&root));
+    test(async || {
+        database(&application(&url, users())).await?;
+        Ok(())
+    })?;
+    assert_eq!(files(&root), ["database_unit_1.sqlite"]);
+
+    // The previous test's connection hasn't rolled back its claim yet, and holds the write lock...
+    let slot = format!("sqlite://{}", root.join("database_unit_1.sqlite").display());
+    let (claimed, wait_for_claim) = std::sync::mpsc::channel();
+    let previous = std::thread::spawn(move || {
+        test(async || {
+            let manager = DatabaseManager::new(&laravel::config::database::Database::default(), "/tmp");
+            let connection = manager.connect(laravel::config::database::ConnectionConfig::new(slot))?;
+            let mut tx = connection.begin().await?;
+            tx.query("DELETE FROM refreshed_database").delete().await?;
+            claimed.send(()).expect("the next test should be waiting");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            tx.rollback().await?;
+            Ok(())
+        })
+    });
+    wait_for_claim
+        .recv()
+        .expect("the previous test should claim its database");
+
+    // ...so the next test's claim, a read then a write, waits for it instead of failing at once.
+    test(async || {
+        let app = application(&url, users());
+        assert_eq!(count(&app, "SELECT COUNT(*) FROM users").await?, 0);
+        Ok(())
+    })?;
+    previous.join().expect("the previous test shouldn't panic")
+}
+
+#[test]
+fn tests_that_only_read_another_sqlite_connection_in_immediate_mode_run_at_the_same_time() -> laravel::Result<()> {
+    let root = TempDir::new("refresh-immediate-reporting");
+    let url = sqlite(&root);
+    let reporting = format!(
+        "sqlite://{}?mode=rwc&transaction_mode=immediate&busy_timeout=200",
+        root.join("reporting.sqlite").display()
+    );
+    let app = |url: &str, reporting: &str| {
+        let reporting = reporting.to_owned();
+        configure(url)
+            .with_config(move |config, _| {
+                config.database.connections.insert(
+                    "reporting".into(),
+                    laravel::config::database::ConnectionConfig::new(reporting),
+                );
+            })
+            .with_migrations(users())
+            .refresh_database()
+            .create()
+    };
+    let read = async |app: &Application| -> laravel::Result<i64> {
+        let manager = app.resolve::<DatabaseManager>().await;
+        Ok(manager
+            .connection("reporting")?
+            .query("SELECT 1")
+            .scalar::<i64>()
+            .await?
+            .unwrap_or(0))
+    };
+
+    // One test reads the other connection and keeps running...
+    let (read_once, wait_for_read) = std::sync::mpsc::channel();
+    let first = {
+        let (url, reporting) = (url.clone(), reporting.clone());
+        std::thread::spawn(move || {
+            test(async || {
+                let app = app(&url, &reporting);
+                assert_eq!(read(&app).await?, 1);
+                read_once.send(()).expect("the second test should be waiting");
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                Ok(())
+            })
+        })
+    };
+    wait_for_read.recv().expect("the first test should read");
+
+    // ...while another test only reads it too, which shouldn't wait for the first test to end.
+    test(async || {
+        let app = app(&url, &reporting);
+        assert_eq!(read(&app).await?, 1);
+        Ok(())
+    })?;
+    first.join().expect("the first test shouldn't panic")
+}
+
+#[test]
+fn an_immediate_test_transaction_that_times_out_on_the_lock_does_not_rebuild_its_database() -> laravel::Result<()> {
+    let root = TempDir::new("refresh-immediate-timeout");
+    let url = format!("{}?transaction_mode=immediate&busy_timeout=200", sqlite(&root));
+    test(async || {
+        database(&application(&url, users())).await?;
+        Ok(())
+    })?;
+    assert_eq!(files(&root), ["database_unit_1.sqlite"]);
+
+    // A table the migrations don't create shows whether the next test rebuilt the database...
+    let slot = format!("sqlite://{}", root.join("database_unit_1.sqlite").display());
+    test(async || {
+        let manager = DatabaseManager::new(&laravel::config::database::Database::default(), "/tmp");
+        let connection = manager.connect(laravel::config::database::ConnectionConfig::new(slot.clone()))?;
+        connection.query("CREATE TABLE kept (id INTEGER)").statement().await?;
+        Ok(())
+    })?;
+
+    // ...when the previous test's connection holds the write lock past the busy timeout.
+    let (claimed, wait_for_claim) = std::sync::mpsc::channel();
+    let (release, wait_for_release) = std::sync::mpsc::channel::<()>();
+    let previous = {
+        let slot = slot.clone();
+        std::thread::spawn(move || {
+            test(async || {
+                let manager = DatabaseManager::new(&laravel::config::database::Database::default(), "/tmp");
+                let connection = manager.connect(laravel::config::database::ConnectionConfig::new(slot))?;
+                let mut tx = connection.begin().await?;
+                tx.query("DELETE FROM refreshed_database").delete().await?;
+                claimed.send(()).expect("the next test should be waiting");
+                // Hold the lock until the next test has given up on it.
+                let _ = wait_for_release.recv();
+                tx.rollback().await?;
+                Ok(())
+            })
+        })
+    };
+    wait_for_claim
+        .recv()
+        .expect("the previous test should claim its database");
+
+    // The next test fails as it claims the database, on the lock, and doesn't try to rebuild it.
+    let error = test(async || {
+        let app = application(&url, users());
+        Ok(app
+            .boot()
+            .await
+            .expect_err("the next test shouldn't claim a database another connection holds"))
+    })?;
+    drop(release);
+    assert!(
+        format!("{error:#}").contains("couldn't acquire a connection to database `primary`"),
+        "the claim should fail as it acquires the test's connection: {error:#}"
+    );
+    assert!(
+        error.chain().any(|cause| cause
+            .downcast_ref::<laravel::db::DatabaseError>()
+            .and_then(laravel::db::DatabaseError::as_server_error)
+            .is_some_and(|server| server.kind == laravel::db::ErrorKind::Busy)),
+        "the claim should fail on the lock: {error:#}"
+    );
+    previous.join().expect("the previous test shouldn't panic")?;
+
+    test(async || {
+        let manager = DatabaseManager::new(&laravel::config::database::Database::default(), "/tmp");
+        let connection = manager.connect(laravel::config::database::ConnectionConfig::new(slot.clone()))?;
+        let kept = connection
+            .query("SELECT COUNT(*) FROM sqlite_master WHERE name = 'kept'")
+            .scalar::<i64>()
+            .await?;
+        assert_eq!(kept, Some(1), "the lock timeout shouldn't rebuild the test's database");
+        Ok(())
+    })
+}

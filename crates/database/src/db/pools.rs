@@ -54,6 +54,8 @@ pub(crate) struct Pool {
     idle_timeout: Option<Duration>,
     max_lifetime: Option<Duration>,
     test_pinned: bool,
+    /// The statement that begins a pinned connection's test transaction, when the pool is pinned.
+    test_begin_sql: Option<&'static str>,
     pg_checkout_savepoint: bool,
     sqlite_in_memory: bool,
     /// The statement that begins a root transaction: `BEGIN`, or SQLite's `BEGIN IMMEDIATE` / `BEGIN EXCLUSIVE`.
@@ -71,8 +73,9 @@ impl Pool {
         acquire_timeout: Duration,
         idle_timeout: Option<Duration>,
         max_lifetime: Option<Duration>,
-        test_pinned: bool,
+        test_begin_sql: Option<&'static str>,
     ) -> Arc<Self> {
+        let test_pinned = test_begin_sql.is_some();
         let pg_checkout_savepoint = test_pinned && options.driver() == Driver::Postgres;
         #[cfg(feature = "database-sqlite")]
         let sqlite_in_memory =
@@ -87,6 +90,7 @@ impl Pool {
             idle_timeout,
             max_lifetime,
             test_pinned,
+            test_begin_sql,
             pg_checkout_savepoint,
             sqlite_in_memory,
             begin_sql,
@@ -294,8 +298,8 @@ impl Pool {
                 return Err(error);
             }
         }
-        if self.test_pinned
-            && let Err(error) = conn.execute_simple("BEGIN").await
+        if let Some(test_begin_sql) = self.test_begin_sql
+            && let Err(error) = conn.execute_simple(test_begin_sql).await
         {
             conn.close().await;
             return Err(error);
@@ -342,6 +346,20 @@ fn begin_sql(options: &DriverOptions) -> &'static str {
     }
     let _ = options;
     "BEGIN"
+}
+
+/// The statement that begins a pinned connection's test transaction. On a SQLite database of the
+/// test's own, which no other connection writes to, it takes the write lock as it begins, whatever
+/// the connection's transaction mode: claiming the database reads and then writes, and a read that
+/// turns into a write fails at once, without waiting for the busy timeout, while the previous
+/// test's connection is still closing. A pinned connection to the configured database, which tests
+/// running at the same time share, begins deferred so their reads don't wait for each other.
+fn test_begin_sql(options: &DriverOptions, own_database: bool) -> &'static str {
+    if own_database && options.driver() == Driver::Sqlite {
+        "BEGIN IMMEDIATE"
+    } else {
+        "BEGIN"
+    }
 }
 
 async fn reap_idle(pool: Weak<Pool>) {
@@ -801,17 +819,20 @@ fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result
                     *config.acquire_timeout,
                     config.idle_timeout.map(Duration::from),
                     config.max_lifetime.map(Duration::from),
-                    false,
-                ),
-                Mode::Test { pinned, .. } => Pool::new(
-                    options,
-                    Arc::clone(&statements),
-                    1,
-                    (*config.acquire_timeout).min(TEST_ACQUIRE_TIMEOUT),
                     None,
-                    None,
-                    *pinned,
                 ),
+                Mode::Test { pinned, database } => {
+                    let test_begin_sql = pinned.then(|| test_begin_sql(&options, database.is_some()));
+                    Pool::new(
+                        options,
+                        Arc::clone(&statements),
+                        1,
+                        (*config.acquire_timeout).min(TEST_ACQUIRE_TIMEOUT),
+                        None,
+                        None,
+                        test_begin_sql,
+                    )
+                }
             };
             Ok(pool)
         })

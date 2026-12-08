@@ -203,6 +203,20 @@ impl DatabaseError {
         matches!(driver, Driver::Postgres) && self.as_server_error().is_some()
     }
 
+    /// Whether the server reports that a table the query names doesn't exist.
+    #[must_use]
+    pub(crate) fn is_missing_table(&self, driver: Driver) -> bool {
+        let Some(server) = self.as_server_error() else {
+            return false;
+        };
+        match driver {
+            Driver::Postgres => server.code.as_deref() == Some("42P01"),
+            Driver::MySql | Driver::MariaDb => server.mysql_errno == Some(1146),
+            // SQLITE_ERROR, which SQLite also returns for other mistakes in a statement.
+            Driver::Sqlite => server.code.as_deref() == Some("1") && server.message.starts_with("no such table"),
+        }
+    }
+
     #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
     #[must_use]
     pub(crate) fn is_missing_database(&self, driver: Driver) -> bool {
