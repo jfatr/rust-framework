@@ -355,9 +355,13 @@ impl ErrorHandler {
     }
 
     pub(crate) fn respond(&self, error: Error, request: &Request) -> Response {
+        let error = Arc::new(error);
         let (status, cause) = self.reporter.status_of(&error);
         record_status(status);
         let reported = self.reporter.report_with(&error, status, false);
+        if reported {
+            record_reported(&error, request);
+        }
 
         let rendered = self
             .errors
@@ -386,17 +390,16 @@ impl ErrorHandler {
             })
             .into_http();
 
-        response.extensions_mut().insert(Handled {
-            error: Arc::new(error),
-            reported,
-        });
+        response.extensions_mut().insert(Handled { error, reported });
         response
     }
 
     pub(super) fn render_failed_renderer(&self, failed: &Error, request: &Request) -> Response {
         let (status, cause) = self.reporter.status_of(failed);
         record_status(status);
-        self.reporter.report_with(failed, status, false);
+        if self.reporter.report_with(failed, status, false) {
+            record_reported(&Arc::new(failed.clone()), request);
+        }
 
         self.render(failed, status, cause, request)
     }
@@ -404,6 +407,10 @@ impl ErrorHandler {
     pub(crate) fn render_panic(&self, panic: Error, request: &Request) -> Response {
         let status = StatusCode::INTERNAL_SERVER_ERROR;
         let reported = self.reporter.report_with(&panic, status, false);
+        let panic = Arc::new(panic);
+        if reported {
+            record_reported(&panic, request);
+        }
 
         let mut response = if self.debug {
             (status, axum::Json(json!({ "message": panic.to_string() }))).into_response()
@@ -412,10 +419,7 @@ impl ErrorHandler {
         } else {
             (status, Html(page::simple(status, "Server Error"))).into_response()
         };
-        response.extensions_mut().insert(Handled {
-            error: Arc::new(panic),
-            reported,
-        });
+        response.extensions_mut().insert(Handled { error: panic, reported });
         response
     }
 
@@ -475,6 +479,22 @@ impl ErrorHandler {
             || (status, Html(page::simple(status, &message))).into_response(),
             |page| crate::http::IntoResponse::into_response((status, page)).into_http(),
         )
+    }
+}
+
+/// Record a reported error in the recorder the request arrived with.
+fn record_reported(error: &Arc<Error>, request: &Request) {
+    use crate::context::Internals as _;
+
+    let captured =
+        crate::context::Context::with_current(|context| context.request().map(|state| state.reports().cloned()))
+            .flatten();
+    let reports = match captured {
+        Some(captured) => captured,
+        None => request.extension::<RecordReports>().cloned(),
+    };
+    if let Some(reports) = reports {
+        reports.record(Arc::clone(error));
     }
 }
 
