@@ -155,8 +155,7 @@ impl Connection {
     /// It's `true` inside a [`transaction`](Self::transaction) closure or a
     /// [`scope`](Transaction::scope) on this connection, including in a savepoint, and `false`
     /// outside one, inside another connection's transaction, and on a handle from
-    /// [`outside_transaction`](Self::outside_transaction). Use it to skip work a rollback could
-    /// invalidate, such as caching rows the transaction has read.
+    /// [`outside_transaction`](Self::outside_transaction).
     #[must_use]
     pub fn in_transaction(&self) -> bool {
         matches!(self.joined(None), Ok(Some(_)))

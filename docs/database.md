@@ -764,6 +764,8 @@ Inside the closure, every query on the transaction's connection joins the transa
 
 Calling `db::transaction` inside another transaction's closure creates a savepoint. When the inner closure fails, only its writes roll back, and the outer transaction carries on. A function may wrap its own writes in `db::transaction`, and it works the same whether or not you call it inside your transaction.
 
+To check whether a transaction is open on the default connection, call `db::in_transaction()`. To check another connection, call `in_transaction()` on that connection.
+
 A few queries behave differently inside a transaction:
 
 - A query from a task started with `task::spawn` fails, because the task could outlive the transaction. Await the work inside the transaction instead, or start it after the commit.
@@ -822,14 +824,6 @@ When no transaction is active, the callback runs immediately. If the transaction
 The callback runs after the connection is released, so it may query the committed data. Its closure must own what it captures, which is why the example uses `async move`. If the callback fails, `db::transaction` returns an `AfterCommitError`, while the committed data remains saved.
 
 After-commit callbacks are held in memory, so they are lost if the process stops before they run. For durable follow-up work, [dispatch a queued job](queues.md) instead. Jobs dispatched inside a transaction automatically wait for the commit, and so do [events](events.md#database-transactions), except for listeners marked `at_dispatch`.
-
-To check whether a transaction is open, call `db::in_transaction()` for the default connection, or `in_transaction()` on a connection. Both are `true` only where queries on that connection join the transaction, so a cache can skip rows that a rollback could still undo:
-
-```rust
-if !db::connection("central")?.in_transaction() {
-    // Cache the rows...
-}
-```
 
 <a name="managing-a-transaction-yourself"></a>
 ### Managing a transaction yourself
