@@ -1,4 +1,6 @@
 use std::borrow::Cow;
+use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::support::statements;
@@ -59,6 +61,61 @@ pub struct Person {
     pub slug: String,
     #[column("is_admin")]
     pub admin: bool,
+}
+
+/// How many keys `CountedUuid` has generated. Only `bulk_inserts_generate_only_missing_uuid_keys` uses it.
+static GENERATED_KEYS: AtomicUsize = AtomicUsize::new(0);
+
+/// A version 7 UUID key that counts how many keys `create` asks it for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CountedUuid(Uuid);
+
+impl fmt::Display for CountedUuid {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl db::Decode for CountedUuid {
+    fn decode(row: &db::Row, index: usize) -> laravel::Result<Self> {
+        <Uuid as db::Decode>::decode(row, index).map(Self)
+    }
+}
+
+impl From<CountedUuid> for db::Value<'_> {
+    fn from(key: CountedUuid) -> Self {
+        key.0.into()
+    }
+}
+
+impl From<&CountedUuid> for db::Value<'_> {
+    fn from(key: &CountedUuid) -> Self {
+        key.0.into()
+    }
+}
+
+impl laravel::url::RouteParam for CountedUuid {
+    fn to_route_param(&self) -> String {
+        self.0.to_string()
+    }
+}
+
+impl laravel::model::ModelKey for CountedUuid {
+    const AGGREGATES: bool = false;
+
+    fn source() -> laravel::model::KeySource<Self> {
+        GENERATED_KEYS.fetch_add(1, Ordering::SeqCst);
+        laravel::model::KeySource::Generated(Self(laravel::str::uuid7()))
+    }
+}
+
+#[model(table = "counted_keys")]
+#[derive(PartialEq)]
+pub struct CountedKey {
+    #[key]
+    pub uuid: CountedUuid,
+    pub name: String,
 }
 
 /// A model whose fields are named as predicates and conversions are. Clippy's `wrong_self_convention`
@@ -1336,6 +1393,26 @@ async fn bulk_inserts_generate_only_missing_uuid_keys() -> laravel::Result<()> {
     app()
         .scope(async || {
             create_tables().await?;
+            db::default_connection()?
+                .schema()
+                .create("counted_keys", |table| {
+                    table.uuid("uuid").primary();
+                    table.string("name");
+                })
+                .await?;
+            GENERATED_KEYS.store(0, Ordering::SeqCst);
+            CountedKey::insert([
+                row!(CountedKey { name: "first" }),
+                row!(CountedKey {
+                    uuid: CountedUuid(Uuid::from_u128(7)),
+                    name: "second"
+                }),
+                row!(CountedKey { name: "third" }),
+            ])
+            .await?;
+            // One key for each row that doesn't set one, and none for the row that does.
+            assert_eq!(GENERATED_KEYS.load(Ordering::SeqCst), 2);
+
             let supplied = Uuid::from_u128(42);
             Person::insert([
                 row!(Person {
