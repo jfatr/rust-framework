@@ -539,12 +539,10 @@ impl MySqlRow {
             .collect()
     }
 
-    pub(crate) fn column_index(&self, name: &str) -> Result<usize, DatabaseError> {
-        let cols = self.0.columns_ref();
-        if let Some(pos) = cols.iter().position(|c| c.name_ref() == name.as_bytes()) {
-            return Ok(pos);
-        }
-        Err(DatabaseError::ColumnNotFound(name.to_owned()))
+    #[inline]
+    pub(crate) fn column_index(&self, name: &str, next: &mut Option<usize>) -> Result<usize, DatabaseError> {
+        super::find_column(self.0.columns_ref(), next, |c| c.name_ref() == name.as_bytes())
+            .ok_or_else(|| DatabaseError::ColumnNotFound(name.to_owned()))
     }
 
     pub(crate) fn check_position(&self, index: usize) -> Result<usize, DatabaseError> {

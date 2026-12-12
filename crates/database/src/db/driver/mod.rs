@@ -278,6 +278,17 @@ pub(crate) enum DriverRow {
     Sqlite(sqlite::SqliteRow),
 }
 
+// Generated readers with distinct names can skip the prefix already matched
+// exactly. A later match leaves the first unconsumed column available.
+fn find_column<T>(columns: &[T], next: &mut Option<usize>, matches: impl Fn(&T) -> bool) -> Option<usize> {
+    let start = next.unwrap_or(0);
+    let offset = columns.get(start..)?.iter().position(matches)?;
+    if offset == 0 && next.is_some() {
+        *next = Some(start + 1);
+    }
+    Some(start + offset)
+}
+
 /// A live physical connection to one enabled backend.
 pub(crate) enum DriverConn {
     #[cfg(feature = "database-postgres")]

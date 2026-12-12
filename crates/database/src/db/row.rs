@@ -156,6 +156,14 @@ impl Row {
         })
     }
 
+    /// Generated readers with distinct field names can read a matching prefix in order.
+    #[doc(hidden)]
+    #[inline]
+    pub fn __read_field<T: Decode>(&self, name: &str, next: &mut Option<usize>) -> Result<T> {
+        let ordinal = dispatch_row!(self.0, row => row.column_index(name, next))?;
+        self.decode_at(ordinal, || name.to_owned())
+    }
+
     fn decode_at<T: Decode>(&self, ordinal: usize, label: impl FnOnce() -> String) -> Result<T> {
         let result = if !T::NULLABLE && self.is_null(ordinal)? {
             Err(crate::error::fail("unexpected null; try decoding as an `Option`"))
@@ -193,7 +201,7 @@ impl Row {
     fn resolve_index(&self, column: &ColumnIndex<'_>) -> Result<usize> {
         let index = match column {
             ColumnIndex::Position(pos) => dispatch_row!(self.0, row => row.check_position(*pos)),
-            ColumnIndex::Name(name) => dispatch_row!(self.0, row => row.column_index(name)),
+            ColumnIndex::Name(name) => dispatch_row!(self.0, row => row.column_index(name, &mut None)),
         };
         Ok(index?)
     }

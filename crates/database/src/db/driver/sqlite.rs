@@ -832,11 +832,10 @@ impl SqliteRow {
         self.columns.iter().map(String::as_str).collect()
     }
 
-    pub(crate) fn column_index(&self, name: &str) -> Result<usize, DatabaseError> {
-        if let Some(pos) = self.columns.iter().position(|c| c == name) {
-            return Ok(pos);
-        }
-        Err(DatabaseError::ColumnNotFound(name.to_owned()))
+    #[inline]
+    pub(crate) fn column_index(&self, name: &str, next: &mut Option<usize>) -> Result<usize, DatabaseError> {
+        super::find_column(&self.columns, next, |c| c == name)
+            .ok_or_else(|| DatabaseError::ColumnNotFound(name.to_owned()))
     }
 
     pub(crate) fn check_position(&self, index: usize) -> Result<usize, DatabaseError> {

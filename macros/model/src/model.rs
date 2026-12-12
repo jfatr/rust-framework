@@ -289,9 +289,11 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
         .iter()
         .filter(|column| column.encrypted)
         .map(|column| &column.ident);
+    let mut names = std::collections::HashSet::new();
+    let unique_columns = columns.iter().all(|column| names.insert(column.name.value()));
     let decoded = columns
         .iter()
-        .map(|Column { ident, ty, name, .. }| quote_spanned!(ty.span()=> #ident: __laravel_row.try_get::<#ty>(#name)?))
+        .map(|Column { ident, ty, name, .. }| quote_spanned!(ty.span()=> #ident: __laravel_row.__read_field::<#ty>(#name, &mut __laravel_next)?))
         .chain(embeds.iter().map(|embed| {
             let Embed { ident, ty, .. } = embed;
             let names = embed.names();
@@ -625,6 +627,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
 
         impl ::laravel::db::FromRow for #name {
             fn from_row(__laravel_row: &::laravel::db::Row) -> #result<Self> {
+                let mut __laravel_next = #unique_columns.then_some(0usize);
                 ::core::result::Result::Ok(Self { #(#decoded),* })
             }
 

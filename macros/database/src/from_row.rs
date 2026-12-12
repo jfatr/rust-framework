@@ -28,9 +28,11 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     let name = input.ident;
     let mut generics = input.generics;
     let mut assignments = Vec::new();
+    let mut names = std::collections::HashSet::new();
     for field in fields.named {
         let ident = field.ident.as_ref().expect("named fields have names");
         let Column { name: column, json } = Column::of(&field)?;
+        names.insert(column.value());
         let ty = &field.ty;
         // An `Option` field reads SQL NULL and JSON null alike as `None`...
         let (decoded, unwrap) = match (json, option_inner(ty)) {
@@ -46,13 +48,15 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
             .make_where_clause()
             .predicates
             .push(parse_quote_spanned!(span=> #decoded: ::laravel::db::Decode));
-        assignments.push(quote_spanned!(span=> #ident: __laravel_row.try_get::<#decoded>(#column)? #unwrap));
+        assignments.push(quote_spanned!(span=> #ident: __laravel_row.__read_field::<#decoded>(#column, &mut __laravel_next)? #unwrap));
     }
+    let unique = names.len() == assignments.len();
     let (implementation, types, constraints) = generics.split_for_impl();
 
     Ok(quote! {
         impl #implementation ::laravel::db::FromRow for #name #types #constraints {
             fn from_row(__laravel_row: &::laravel::db::Row) -> ::laravel::Result<Self> {
+                let mut __laravel_next = #unique.then_some(0usize);
                 ::core::result::Result::Ok(Self { #(#assignments),* })
             }
         }

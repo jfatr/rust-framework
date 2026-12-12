@@ -312,6 +312,29 @@ async fn row_mapping_contract(connection: &Connection) -> laravel::Result<()> {
     };
     let sql = "SELECT NULL AS note, 'mapped' AS label, 17 AS id, 3 AS type, 99 AS extra";
     assert_eq!(connection.query(sql).select_as::<Record<i64>>().await?, [expected]);
+    // A name that reappears after a mismatch still reads its first occurrence.
+    let duplicate = "SELECT 17 AS id, 3 AS type, NULL AS note, 99 AS type, 'mapped' AS label";
+    let record = connection
+        .query(duplicate)
+        .select_one_as::<Record<i64>>()
+        .await?
+        .unwrap();
+    assert_eq!(record.r#type, 3);
+    assert_eq!(record.name, "mapped");
+
+    #[derive(db::FromRow)]
+    struct Repeated {
+        id: i64,
+        #[db(rename = "id")]
+        same_id: i64,
+    }
+    let repeated = connection
+        .query("SELECT 17 AS id, 99 AS id")
+        .select_one_as::<Repeated>()
+        .await?
+        .unwrap();
+    assert_eq!((repeated.id, repeated.same_id), (17, 17));
+
     let column = "SELECT 23 AS id UNION ALL SELECT NULL UNION ALL SELECT 17";
     let mut ids = connection.query(column).select_as::<Option<i64>>().await?;
     ids.sort();

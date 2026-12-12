@@ -863,15 +863,16 @@ impl PgRow {
         self.0.columns().iter().map(|c| c.name()).collect()
     }
 
-    pub(crate) fn column_index(&self, name: &str) -> Result<usize, DatabaseError> {
-        let columns = self.0.columns();
-        if let Some(pos) = columns.iter().position(|c| c.name() == name) {
-            return Ok(pos);
-        }
-        if let Some(pos) = columns.iter().position(|c| c.name().eq_ignore_ascii_case(name)) {
-            return Ok(pos);
-        }
-        Err(DatabaseError::ColumnNotFound(name.to_owned()))
+    #[inline]
+    pub(crate) fn column_index(&self, name: &str, next: &mut Option<usize>) -> Result<usize, DatabaseError> {
+        super::find_column(self.0.columns(), next, |c| c.name() == name)
+            .or_else(|| {
+                self.0
+                    .columns()
+                    .iter()
+                    .position(|c| c.name().eq_ignore_ascii_case(name))
+            })
+            .ok_or_else(|| DatabaseError::ColumnNotFound(name.to_owned()))
     }
 
     pub(crate) fn check_position(&self, index: usize) -> Result<usize, DatabaseError> {
