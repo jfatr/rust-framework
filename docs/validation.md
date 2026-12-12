@@ -1781,6 +1781,35 @@ impl ValidationRule for PostalCode {
 }
 ```
 
+If your rule compares several values in an object, you may use `deserialize` to read the object as a struct. For example, a price range may arrive as numbers in JSON or as text from a form. Laravel accepts both when decoding the minimum and maximum as integers:
+
+```rust
+#[derive(Deserialize)]
+struct Range {
+    min: u32,
+    max: u32,
+}
+
+struct Ordered;
+
+impl ValidationRule for Ordered {
+    async fn validate(&self, field: &Field<'_>) -> Result<(), RuleError> {
+        let Some(value) = field.value else {
+            return Ok(());
+        };
+
+        let range = value.deserialize::<Range>()
+            .map_err(|_| field.reject("Enter two whole numbers."))?;
+
+        if range.min > range.max {
+            return Err(field.reject("The minimum exceeds the maximum."));
+        }
+
+        Ok(())
+    }
+}
+```
+
 Return `Ok(())` to accept the value, or `Err(field.reject(message))` to reject it. Laravel fills in these placeholders in your rule's message:
 
 | Placeholder | Value |
