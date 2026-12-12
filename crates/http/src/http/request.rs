@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::error::Error as StdError;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -727,16 +728,34 @@ impl Request {
     /// Whether the most preferred type in the `Accept` header is JSON, such as `application/json`
     /// or `application/vnd.api+json`.
     pub fn wants_json(&self) -> bool {
-        self.acceptable_types()
-            .first()
-            .is_some_and(|preferred| preferred.contains("/json") || preferred.contains("+json"))
+        self.json_preference().unwrap_or(false)
+    }
+
+    /// No preference when the client accepts anything or lists no usable types.
+    pub(crate) fn json_preference(&self) -> Option<bool> {
+        // min_by keeps the first entry on ties, just like the stable sort below.
+        let (kind, _) = self.accepted_ranges().min_by(|a, b| b.1.total_cmp(&a.1))?;
+        if matches!(kind, "*" | "*/*") {
+            return None;
+        }
+        let kind = lowercase(kind);
+        Some(kind.contains("/json") || kind.contains("+json"))
     }
 
     /// The content types that the `Accept` header lists, lowercased and sorted by quality value
     /// with the most preferred first. Types that the header rules out with `q=0` are left out.
     pub fn acceptable_types(&self) -> Vec<String> {
-        let mut types: Vec<(String, f32)> = self
-            .parts
+        self.preferred_types().map(str::to_ascii_lowercase).collect()
+    }
+
+    fn preferred_types(&self) -> impl Iterator<Item = &str> {
+        let mut types: Vec<_> = self.accepted_ranges().collect();
+        types.sort_by(|a, b| b.1.total_cmp(&a.1));
+        types.into_iter().map(|(kind, _)| kind)
+    }
+
+    fn accepted_ranges(&self) -> impl Iterator<Item = (&str, f32)> {
+        self.parts
             .headers
             .get_all(header::ACCEPT)
             .iter()
@@ -744,7 +763,7 @@ impl Request {
             .flat_map(|value| value.split(','))
             .filter_map(|item| {
                 let mut parts = item.split(';');
-                let kind = parts.next()?.trim().to_ascii_lowercase();
+                let kind = parts.next()?.trim();
                 let quality = parts
                     .filter_map(|parameter| parameter.trim().split_once('='))
                     .filter(|(name, _)| name.eq_ignore_ascii_case("q"))
@@ -752,10 +771,6 @@ impl Request {
                     .unwrap_or(1.0);
                 (!kind.is_empty() && quality > 0.0).then_some((kind, quality))
             })
-            .collect();
-
-        types.sort_by(|a, b| b.1.total_cmp(&a.1));
-        types.into_iter().map(|(kind, _)| kind).collect()
     }
 
     /// Whether the client accepts any of the given content types. Each type may be a full type,
@@ -766,8 +781,9 @@ impl Request {
             return true;
         }
 
-        self.acceptable_types().iter().any(|accept| {
-            accept == "*/*" || accept == "*" || types.iter().any(|kind| matches_type(accept, &full_type(kind)))
+        self.preferred_types().any(|accept| {
+            let accept = lowercase(accept);
+            accept == "*/*" || accept == "*" || types.iter().any(|kind| matches_type(&accept, &full_type(kind)))
         })
     }
 
@@ -791,7 +807,8 @@ impl Request {
     /// client whose most preferred type is `*/*` prefers the first type you list. Returns `None`
     /// when the client accepts none of the types or sent no `Accept` header.
     pub fn prefers<'a>(&self, types: &[&'a str]) -> Option<&'a str> {
-        self.acceptable_types().iter().find_map(|accept| {
+        self.preferred_types().find_map(|accept| {
+            let accept = lowercase(accept);
             if accept == "*/*" || accept == "*" {
                 return types.first().copied();
             }
@@ -799,7 +816,7 @@ impl Request {
                 .iter()
                 .find(|kind| {
                     let kind = full_type(kind);
-                    matches_type(accept, &kind) || matches_type(&kind, accept)
+                    matches_type(&accept, &kind) || matches_type(&kind, &accept)
                 })
                 .copied()
         })
@@ -1115,11 +1132,19 @@ fn is_param(key: &str, name: &str) -> bool {
     key == name || key.strip_prefix(name).is_some_and(|rest| rest.starts_with('['))
 }
 
-fn full_type(kind: &str) -> String {
-    if kind.contains('/') {
-        kind.to_ascii_lowercase()
+fn lowercase(kind: &str) -> Cow<'_, str> {
+    if kind.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(kind.to_ascii_lowercase())
     } else {
-        mime_guess::from_ext(kind).first_raw().unwrap_or(kind).to_owned()
+        Cow::Borrowed(kind)
+    }
+}
+
+fn full_type(kind: &str) -> Cow<'_, str> {
+    if kind.contains('/') {
+        lowercase(kind)
+    } else {
+        Cow::Borrowed(mime_guess::from_ext(kind).first_raw().unwrap_or(kind))
     }
 }
 
@@ -1130,7 +1155,11 @@ fn matches_type(accept: &str, kind: &str) -> bool {
     let (accept_type, accept_subtype) = accept.split_once('/').unwrap_or((accept, ""));
     let (kind_type, kind_subtype) = kind.split_once('/').unwrap_or((kind, ""));
 
-    accept_type == kind_type && (accept_subtype == "*" || kind_subtype.ends_with(&format!("+{accept_subtype}")))
+    accept_type == kind_type
+        && (accept_subtype == "*"
+            || kind_subtype
+                .strip_suffix(accept_subtype)
+                .is_some_and(|prefix| prefix.ends_with('+')))
 }
 
 /// The scheme and host a request was made to, such as `https://example.com`.

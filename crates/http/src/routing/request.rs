@@ -21,13 +21,8 @@ impl Request {
             return true;
         }
 
-        let accepts_anything = self
-            .acceptable_types()
-            .first()
-            .is_none_or(|preferred| preferred == "*/*" || preferred == "*");
-        let is_inertia = self.header("x-inertia").is_some();
-
-        self.wants_json() || (self.ajax() && !is_inertia && accepts_anything)
+        self.json_preference()
+            .unwrap_or_else(|| self.ajax() && self.header("x-inertia").is_none())
     }
 
     /// The matched route, once the request has been routed. Returns `None` before routing, such as

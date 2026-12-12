@@ -238,6 +238,29 @@ fn accepted_types_are_ordered_by_preference() {
 }
 
 #[test]
+fn equal_quality_preserves_header_order_across_accept_lines() {
+    let client = request(
+        "/",
+        &[
+            ("accept", "text/plain;q=0, TEXT/HTML;q=0.8"),
+            ("accept", "APPLICATION/JSON;Q=0.8, */*;q=0.1"),
+        ],
+    );
+    assert_eq!(client.acceptable_types(), ["text/html", "application/json", "*/*"]);
+    assert!(!client.wants_json());
+    assert!(!client.expects_json());
+    assert_eq!(client.prefers(&["json", "html"]), Some("html"));
+}
+
+#[test]
+fn a_later_higher_quality_json_type_beats_an_earlier_wildcard() {
+    let client = request("/", &[("accept", "*/*;q=0.2, APPLICATION/VND.API+JSON;q=0.9")]);
+    assert!(client.expects_json());
+    assert!(client.wants_json());
+    assert_eq!(client.prefers(&["html", "json"]), Some("json"));
+}
+
+#[test]
 fn clients_get_the_type_they_prefer() {
     let agent = request("/", &[("accept", "text/markdown, text/html;q=0.9")]);
     assert_eq!(agent.prefers(&["text/html", "text/markdown"]), Some("text/markdown"));
