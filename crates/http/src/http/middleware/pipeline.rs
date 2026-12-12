@@ -9,9 +9,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use axum::body::Body;
 use axum::response::IntoResponse;
 use axum::routing::{MethodRouter, Route};
 use futures_util::future::BoxFuture;
+use http::request::Parts;
 use tower::layer::util::Stack;
 use tower::util::Oneshot;
 use tower::{Layer as TowerLayer, Service, ServiceExt};
@@ -155,8 +157,8 @@ trait Chained: Send + Sync {
 
     /// Fast synchronous step used by [`ChainService`] for built-in global middleware to avoid
     /// per-middleware `BoxFuture` allocations and `Request::from_http` round-trips.
-    fn try_sync(&self, request: axum::extract::Request, _can_skip_empty: bool) -> SyncStep {
-        SyncStep::Async(request)
+    fn try_sync(&self, _parts: &mut Parts, _body: &Body, _can_skip_empty: bool) -> SyncStep {
+        SyncStep::Async
     }
 
     /// Whether this middleware is a built-in sync-capable step (used to determine if any custom
@@ -167,12 +169,9 @@ trait Chained: Send + Sync {
 }
 
 enum SyncStep {
-    Continue {
-        request: axum::extract::Request,
-        after: Option<AfterHook>,
-    },
-    Respond(axum::response::Response),
-    Async(axum::extract::Request),
+    Continue(Option<AfterHook>),
+    Reject(crate::error::Error),
+    Async,
 }
 
 enum AfterHook {
@@ -259,52 +258,35 @@ impl Chained for BuiltinSync {
         }
     }
 
-    fn try_sync(&self, mut request: axum::extract::Request, can_skip_empty: bool) -> SyncStep {
+    fn try_sync(&self, parts: &mut Parts, body: &Body, can_skip_empty: bool) -> SyncStep {
         match self {
-            Self::SecurityHeaders(_) => SyncStep::Continue {
-                request,
-                after: Some(AfterHook::SecurityHeaders),
+            Self::SecurityHeaders(_) => SyncStep::Continue(Some(AfterHook::SecurityHeaders)),
+            Self::TrustHosts(hosts) => match hosts.check_http(parts) {
+                Ok(()) => SyncStep::Continue(None),
+                Err(error) => SyncStep::Reject(error),
             },
-            Self::TrustHosts(hosts) => {
-                let (parts, body) = request.into_parts();
-                if let Err(error) = hosts.check_http(&parts) {
-                    return SyncStep::Respond(error.into_response());
-                }
-                SyncStep::Continue {
-                    request: axum::extract::Request::from_parts(parts, body),
-                    after: None,
-                }
-            }
-            Self::HandleCors(cors) => {
-                let (parts, body) = request.into_parts();
-                let sync = cors.check_http(&parts);
-                let request = axum::extract::Request::from_parts(parts, body);
-                match sync {
-                    CorsSync::Skip => SyncStep::Continue { request, after: None },
-                    CorsSync::Apply(allow_origin) => SyncStep::Continue {
-                        request,
-                        after: Some(AfterHook::Cors {
-                            cors: Arc::clone(cors),
-                            allow_origin,
-                        }),
-                    },
-                    CorsSync::Preflight => SyncStep::Async(request),
-                }
-            }
+            Self::HandleCors(cors) => match cors.check_http(parts) {
+                CorsSync::Skip => SyncStep::Continue(None),
+                CorsSync::Apply(allow_origin) => SyncStep::Continue(Some(AfterHook::Cors {
+                    cors: Arc::clone(cors),
+                    allow_origin,
+                })),
+                CorsSync::Preflight => SyncStep::Async,
+            },
             Self::SpoofMethods(_) => {
-                if request.method() != http::Method::POST {
-                    SyncStep::Continue { request, after: None }
+                if SpoofMethods::needs_check(parts) {
+                    SyncStep::Async
                 } else {
-                    SyncStep::Async(request)
+                    SyncStep::Continue(None)
                 }
             }
             Self::TrimStrings(trim) => {
-                trim.apply_to_http(&mut request, can_skip_empty);
-                SyncStep::Continue { request, after: None }
+                trim.apply_to_http(parts, body, can_skip_empty);
+                SyncStep::Continue(None)
             }
             Self::ConvertEmptyStringsToNull(convert) => {
-                convert.apply_to_http(&mut request, can_skip_empty);
-                SyncStep::Continue { request, after: None }
+                convert.apply_to_http(parts, body, can_skip_empty);
+                SyncStep::Continue(None)
             }
         }
     }
@@ -449,25 +431,21 @@ impl Service<axum::extract::Request> for ChainService {
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, mut request: axum::extract::Request) -> Self::Future {
+    fn call(&mut self, request: axum::extract::Request) -> Self::Future {
         let mut after = AfterHooks::default();
+        let (mut parts, body) = request.into_parts();
 
         for (index, step) in self.chain.iter().enumerate() {
-            match step.try_sync(request, self.all_builtin) {
-                SyncStep::Continue {
-                    request: next_req,
-                    after: hook,
-                } => {
-                    request = next_req;
-                    if let Some(hook) = hook {
-                        after.push(hook);
-                    }
-                }
-                SyncStep::Respond(mut response) => {
+            match step.try_sync(&mut parts, &body, self.all_builtin) {
+                SyncStep::Continue(Some(hook)) => after.push(hook),
+                SyncStep::Continue(None) => {}
+                SyncStep::Reject(error) => {
+                    let mut response = error.into_response();
                     after.apply_reverse(response.headers_mut());
                     return ChainFuture(ChainFutureInner::Immediate(Some(response)));
                 }
-                SyncStep::Async(req) => {
+                SyncStep::Async => {
+                    let req = axum::extract::Request::from_parts(parts, body);
                     let next = Next {
                         chain: Arc::clone(&self.chain),
                         index,
@@ -481,6 +459,7 @@ impl Service<axum::extract::Request> for ChainService {
             }
         }
 
+        let request = axum::extract::Request::from_parts(parts, body);
         if self.sole_global
             && self.all_builtin
             && http_body::Body::is_end_stream(request.body())

@@ -57,24 +57,34 @@ impl TrimStrings {
         Self { except, transform }
     }
 
-    pub(crate) fn apply_to_http(&self, request: &mut axum::extract::Request, can_skip_empty: bool) {
-        defer_transform(&self.transform, request, can_skip_empty);
+    pub(crate) fn apply_to_http(
+        &self,
+        parts: &mut http::request::Parts,
+        body: &axum::body::Body,
+        can_skip_empty: bool,
+    ) {
+        defer_transform(&self.transform, parts, body, can_skip_empty);
     }
 }
 
 /// Add the transform for whenever the input is read. When every middleware in its chain is built in
 /// (`can_skip_empty`), a request without a query string, body, or loaded input has no input to
 /// transform, so it gets none.
-fn defer_transform(transform: &Transform, request: &mut axum::extract::Request, can_skip_empty: bool) {
+fn defer_transform(
+    transform: &Transform,
+    parts: &mut http::request::Parts,
+    body: &axum::body::Body,
+    can_skip_empty: bool,
+) {
     if can_skip_empty
-        && request.uri().query().is_none()
-        && http_body::Body::is_end_stream(request.body())
-        && !crate::http::request::has_loaded_input(request.extensions())
+        && parts.uri.query().is_none()
+        && http_body::Body::is_end_stream(body)
+        && !crate::http::request::has_loaded_input(&parts.extensions)
     {
         return;
     }
-    request
-        .extensions_mut()
+    parts
+        .extensions
         .get_or_insert_default::<Transforms>()
         .push(transform.clone());
 }
@@ -134,8 +144,13 @@ impl ConvertEmptyStringsToNull {
         Self { except, transform }
     }
 
-    pub(crate) fn apply_to_http(&self, request: &mut axum::extract::Request, can_skip_empty: bool) {
-        defer_transform(&self.transform, request, can_skip_empty);
+    pub(crate) fn apply_to_http(
+        &self,
+        parts: &mut http::request::Parts,
+        body: &axum::body::Body,
+        can_skip_empty: bool,
+    ) {
+        defer_transform(&self.transform, parts, body, can_skip_empty);
     }
 }
 

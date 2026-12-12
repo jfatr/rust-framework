@@ -295,6 +295,25 @@ async fn javascript_spoofs_with_a_header() {
 }
 
 #[tokio::test]
+async fn json_posts_only_override_the_method_from_a_header_or_query_before_the_body_is_read() {
+    let app = app(&[]);
+    let body = json!({ "_method": "DELETE" });
+
+    app.post("/posts/1").json(&body).await.assert_ok().assert_see("posted");
+    app.post("/posts/1?_method=DELETE")
+        .json(&body)
+        .await
+        .assert_ok()
+        .assert_see("deleted");
+    app.post("/posts/1")
+        .json(&body)
+        .header("x-http-method-override", "DELETE")
+        .await
+        .assert_ok()
+        .assert_see("deleted");
+}
+
+#[tokio::test]
 async fn only_state_changing_methods_can_be_spoofed() {
     app(&[])
         .post("/posts/1")

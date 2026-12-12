@@ -30,6 +30,23 @@ use crate::http::{Request, Response, header};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpoofMethods;
 
+impl SpoofMethods {
+    // An unread JSON body is never read for method spoofing. Keep the synchronous
+    // chain when neither an override header nor a query can supply a method.
+    pub(crate) fn needs_check(parts: &http::request::Parts) -> bool {
+        parts.method == Method::POST
+            && (parts.headers.contains_key("x-http-method-override")
+                || parts
+                    .extensions
+                    .get::<axum::extract::OriginalUri>()
+                    .map_or(&parts.uri, |original| &original.0)
+                    .query()
+                    .is_some()
+                || crate::http::request::has_loaded_input(&parts.extensions)
+                || BodyKind::of(&parts.headers) != BodyKind::Json)
+    }
+}
+
 impl Middleware for SpoofMethods {
     async fn handle(&self, mut request: Request, next: Next) -> Result<Response> {
         if request.method() == Method::POST
