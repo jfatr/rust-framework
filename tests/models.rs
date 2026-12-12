@@ -1332,6 +1332,40 @@ async fn delete_destroy_and_refresh() -> laravel::Result<()> {
 }
 
 #[tokio::test]
+async fn bulk_inserts_generate_only_missing_uuid_keys() -> laravel::Result<()> {
+    app()
+        .scope(async || {
+            create_tables().await?;
+            let supplied = Uuid::from_u128(42);
+            Person::insert([
+                row!(Person {
+                    slug: "first",
+                    admin: false
+                }),
+                row!(Person {
+                    uuid: supplied,
+                    slug: "second",
+                    admin: false
+                }),
+                row!(Person {
+                    slug: "third",
+                    admin: false
+                }),
+            ])
+            .await?;
+
+            let keys = Person::query().order_by(Person::slug).pluck(Person::uuid).await?;
+            assert_eq!(keys.len(), 3);
+            assert_eq!(keys[1], supplied);
+            assert_eq!(keys[0].get_version_num(), 7);
+            assert_eq!(keys[2].get_version_num(), 7);
+            assert_ne!(keys[0], keys[2]);
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn uuid_keys_custom_tables_columns_and_connections() -> laravel::Result<()> {
     let app = app();
 

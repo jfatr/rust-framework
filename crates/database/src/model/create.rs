@@ -873,13 +873,13 @@ fn row<M: Model>(draft: &Draft<M>, left_out: &[&'static str], location: &'static
     let mut values = draft.values();
     Timestamps::of::<M>().inserting(std::slice::from_mut(&mut values));
     let key = M::META.key.name();
-    let missing = missing_columns::<M>(&values);
+    // Asking for the source can generate a UUID or ULID. Only ask once, for a missing key.
+    let source = values.get(key).is_none().then(M::Key::source);
+    let missing = missing_columns::<M>(&values, matches!(source, Some(KeySource::Input)));
     if !missing.is_empty() {
         return Err(crate::error::fail(missing_message(&missing, left_out)).at(location));
     }
-    if values.get(key).is_none()
-        && let KeySource::Generated(generated) = M::Key::source()
-    {
+    if let Some(KeySource::Generated(generated)) = source {
         values = values.set(key, generated);
     }
 
@@ -888,9 +888,8 @@ fn row<M: Model>(draft: &Draft<M>, left_out: &[&'static str], location: &'static
 
 /// Returns the required columns that `values` leaves out, including the key when the values must
 /// set it.
-fn missing_columns<M: Model>(values: &Values) -> Vec<&'static Field<M>> {
+fn missing_columns<M: Model>(values: &Values, key_required: bool) -> Vec<&'static Field<M>> {
     let key = M::META.key.name();
-    let key_required = matches!(M::Key::source(), KeySource::Input);
     M::META
         .columns
         .iter()
