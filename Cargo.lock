@@ -2617,6 +2617,7 @@ dependencies = [
  "jiff",
  "laravel-rust",
  "laravel-rust-macros",
+ "libc",
  "log",
  "opentelemetry",
  "opentelemetry_sdk",

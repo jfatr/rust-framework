@@ -114,6 +114,16 @@ pub fn uuid() -> Uuid {
 /// Panics when the operating system can't provide random bytes.
 #[must_use]
 pub fn uuid7() -> Uuid {
+    #[cfg(target_os = "macos")]
+    let random = {
+        // macOS buffers and reseeds its system CSPRNG, including after fork.
+        // Calling getentropy for every UUID is costly for bulk inserts.
+        let mut tail = [0u8; 10];
+        // SAFETY: tail is writable for exactly the number of bytes passed here.
+        unsafe { libc::arc4random_buf(tail.as_mut_ptr().cast(), tail.len()) };
+        tail
+    };
+    #[cfg(not(target_os = "macos"))]
     let random: [u8; 10] = bytes();
 
     uuid::Builder::from_unix_timestamp_millis(milliseconds(), &random).into_uuid()
