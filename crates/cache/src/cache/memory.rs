@@ -1,8 +1,8 @@
-use std::hash::RandomState;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use hashbrown::HashMap;
+use hashbrown::HashTable;
 
 use super::store::{Store, add_to_integer};
 use crate::error::Result;
@@ -20,10 +20,24 @@ pub struct MemoryStore {
 
 #[derive(Debug, Default)]
 struct Entries {
-    values: HashMap<String, Entry, RandomState>,
-    locks: HashMap<String, Entry, RandomState>,
-    value_sweep: Sweep,
-    lock_sweep: Sweep,
+    values: Table,
+    locks: Table,
+}
+
+#[derive(Debug, Default)]
+struct Table {
+    rows: HashTable<Row>,
+    hasher: RandomState,
+    remaining: usize,
+}
+
+// Keep the hash for resizes. On 64-bit targets, dropping String's spare capacity
+// field pays for the cached hash. Always compare the full key on lookup.
+#[derive(Debug)]
+struct Row {
+    hash: u64,
+    key: Box<str>,
+    entry: Entry,
 }
 
 #[derive(Debug)]
@@ -44,64 +58,67 @@ impl Entry {
     }
 }
 
-#[derive(Debug, Default)]
-struct Sweep {
-    remaining: usize,
-}
+impl Table {
+    fn live(&mut self, key: &str, now: SystemTime) -> Option<&mut Entry> {
+        let hash = self.hasher.hash_one(key);
+        let slot = self.rows.find_entry(hash, |row| row.key.as_ref() == key).ok()?;
+        if !slot.get().entry.is_live(now) {
+            slot.remove();
+            return None;
+        }
+        Some(&mut slot.into_mut().entry)
+    }
 
-impl Sweep {
-    fn tick(&mut self, map: &mut HashMap<String, Entry, RandomState>, now: SystemTime) {
+    fn remove(&mut self, key: &str) -> Option<Entry> {
+        let hash = self.hasher.hash_one(key);
+        let slot = self.rows.find_entry(hash, |row| row.key.as_ref() == key).ok()?;
+        Some(slot.remove().0.entry)
+    }
+
+    #[inline(never)]
+    fn insert(&mut self, key: impl AsRef<str> + Into<Box<str>>, entry: Entry) {
+        let hash = self.hasher.hash_one(key.as_ref());
+        // HashTable::entry reserves a slot even on a hit. Overwrites must not grow a full table.
+        if let Some(row) = self.rows.find_mut(hash, |row| row.key.as_ref() == key.as_ref()) {
+            row.entry = entry;
+            return;
+        }
+        self.rows.insert_unique(
+            hash,
+            Row {
+                hash,
+                key: key.into(),
+                entry,
+            },
+            |row| row.hash,
+        );
+    }
+
+    fn tick(&mut self, now: SystemTime) {
         // Shorten the batch after removals, but never extend it as new keys arrive.
-        self.remaining = self.remaining.min(map.len().max(64));
+        self.remaining = self.remaining.min(self.rows.len().max(64));
         if self.remaining <= 1 {
-            self.run(map, now);
+            self.sweep(now);
         } else {
             self.remaining -= 1;
         }
     }
 
-    fn run(&mut self, map: &mut HashMap<String, Entry, RandomState>, now: SystemTime) {
-        map.retain(|_, entry| entry.is_live(now));
+    fn sweep(&mut self, now: SystemTime) {
+        self.rows.retain(|row| row.entry.is_live(now));
         // retain scans capacity. Leave room for regrowth without scanning a past peak.
-        self.remaining = map.len().max(64);
-        map.shrink_to(self.remaining.saturating_mul(2));
+        self.remaining = self.rows.len().max(64);
+        self.rows.shrink_to(self.remaining.saturating_mul(2), |row| row.hash);
     }
 }
 
 impl Entries {
-    fn live(&mut self, key: &str, now: SystemTime) -> Option<&mut Entry> {
-        if self.values.get(key).is_some_and(|entry| !entry.is_live(now)) {
-            self.values.remove(key);
+    fn insert(&mut self, key: impl AsRef<str> + Into<Box<str>>, value: String, ttl: Duration, now: SystemTime) {
+        self.values.insert(key, Entry::new(value, ttl, now));
+        self.values.tick(now);
+        if self.locks.rows.capacity() > 0 {
+            self.locks.tick(now);
         }
-
-        self.values.get_mut(key)
-    }
-
-    fn insert(&mut self, key: &str, value: String, ttl: Duration, now: SystemTime) {
-        self.values.entry_ref(key).insert(Entry::new(value, ttl, now));
-        self.record_write(now);
-    }
-
-    fn record_write(&mut self, now: SystemTime) {
-        self.value_sweep.tick(&mut self.values, now);
-        self.lock_sweep.tick(&mut self.locks, now);
-    }
-
-    fn record_lock(&mut self, now: SystemTime) {
-        self.lock_sweep.tick(&mut self.locks, now);
-    }
-
-    fn sweep(&mut self, now: SystemTime) {
-        self.value_sweep.run(&mut self.values, now);
-        self.lock_sweep.run(&mut self.locks, now);
-    }
-
-    fn held_lock(&mut self, name: &str, now: SystemTime) -> Option<&mut Entry> {
-        if self.locks.get(name).is_some_and(|lock| !lock.is_live(now)) {
-            self.locks.remove(name);
-        }
-
-        self.locks.get_mut(name)
     }
 }
 
@@ -115,6 +132,7 @@ impl Store for MemoryStore {
     async fn get(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .entries()
+            .values
             .live(key, crate::clock::system_now())
             .map(|entry| entry.value.clone()))
     }
@@ -132,7 +150,7 @@ impl Store for MemoryStore {
     async fn increment(&self, key: &str, by: i64) -> Result<Option<i64>> {
         let mut entries = self.entries();
         let now = crate::clock::system_now();
-        let Some(entry) = entries.live(key, now) else {
+        let Some(entry) = entries.values.live(key, now) else {
             return Ok(None);
         };
 
@@ -161,7 +179,7 @@ impl Store for MemoryStore {
     async fn increment_or_add(&self, key: &str, by: i64, ttl: Duration) -> Result<i64> {
         let mut entries = self.entries();
         let now = crate::clock::system_now();
-        if let Some(entry) = entries.live(key, now) {
+        if let Some(entry) = entries.values.live(key, now) {
             let value = add_to_integer(key, &entry.value, by)?;
             entry.value = value.to_string();
             return Ok(value);
@@ -175,7 +193,7 @@ impl Store for MemoryStore {
     async fn compare_and_swap(&self, key: &str, current: Option<&str>, new: String, ttl: Duration) -> Result<bool> {
         let mut entries = self.entries();
         let now = crate::clock::system_now();
-        if entries.live(key, now).map(|entry| entry.value.as_str()) != current {
+        if entries.values.live(key, now).map(|entry| entry.value.as_str()) != current {
             return Ok(false);
         }
 
@@ -187,7 +205,7 @@ impl Store for MemoryStore {
     async fn touch(&self, key: &str, ttl: Duration) -> Result<bool> {
         let mut entries = self.entries();
         let now = crate::clock::system_now();
-        let Some(entry) = entries.live(key, now) else {
+        let Some(entry) = entries.values.live(key, now) else {
             return Ok(false);
         };
 
@@ -202,7 +220,7 @@ impl Store for MemoryStore {
 
         Ok(keys
             .iter()
-            .map(|key| entries.live(key, now).map(|entry| entry.value.clone()))
+            .map(|key| entries.values.live(key, now).map(|entry| entry.value.clone()))
             .collect())
     }
 
@@ -210,15 +228,17 @@ impl Store for MemoryStore {
         let mut entries = self.entries();
         let now = crate::clock::system_now();
         for (key, value) in values {
-            entries.values.insert(key, Entry::new(value, ttl, now));
-            entries.record_write(now);
+            entries.insert(key, value, ttl, now);
         }
 
         Ok(())
     }
 
     async fn prune(&self) -> Result<bool> {
-        self.entries().sweep(crate::clock::system_now());
+        let mut entries = self.entries();
+        let now = crate::clock::system_now();
+        entries.values.sweep(now);
+        entries.locks.sweep(now);
 
         Ok(true)
     }
@@ -226,16 +246,15 @@ impl Store for MemoryStore {
     async fn acquire_lock(&self, name: &str, owner: &str, ttl: Duration) -> Result<bool> {
         let mut entries = self.entries();
         let now = crate::clock::system_now();
-        if entries.held_lock(name, now).is_some() {
+        if entries.locks.live(name, now).is_some() {
             return Ok(false);
         }
 
         // Sweep before starting the lease so maintenance cannot consume its TTL.
-        entries.record_lock(now);
-        entries.locks.insert(
-            name.to_owned(),
-            Entry::new(owner.to_owned(), ttl, crate::clock::system_now()),
-        );
+        entries.locks.tick(now);
+        entries
+            .locks
+            .insert(name, Entry::new(owner.to_owned(), ttl, crate::clock::system_now()));
 
         Ok(true)
     }
@@ -243,7 +262,7 @@ impl Store for MemoryStore {
     async fn release_lock(&self, name: &str, owner: &str) -> Result<bool> {
         let mut entries = self.entries();
         let now = crate::clock::system_now();
-        if entries.held_lock(name, now).is_none_or(|lock| lock.value != owner) {
+        if entries.locks.live(name, now).is_none_or(|lock| lock.value != owner) {
             return Ok(false);
         }
 
@@ -261,7 +280,7 @@ impl Store for MemoryStore {
     async fn refresh_lock(&self, name: &str, owner: &str, ttl: Duration) -> Result<bool> {
         let mut entries = self.entries();
         let now = crate::clock::system_now();
-        let Some(lock) = entries.held_lock(name, now).filter(|lock| lock.value == owner) else {
+        let Some(lock) = entries.locks.live(name, now).filter(|lock| lock.value == owner) else {
             return Ok(false);
         };
 
@@ -273,7 +292,8 @@ impl Store for MemoryStore {
     async fn lock_owner(&self, name: &str) -> Result<Option<String>> {
         Ok(self
             .entries()
-            .held_lock(name, crate::clock::system_now())
+            .locks
+            .live(name, crate::clock::system_now())
             .map(|lock| lock.value.clone()))
     }
 }
@@ -283,6 +303,41 @@ mod tests {
     use super::*;
 
     const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn overwriting_a_full_table_does_not_grow_it() {
+        let mut table = Table::default();
+        let now = SystemTime::UNIX_EPOCH;
+        table.insert("first", Entry::new("old".into(), MINUTE, now));
+        let capacity = table.rows.capacity();
+        for index in 1..capacity {
+            table.insert(index.to_string(), Entry::new("other".into(), MINUTE, now));
+        }
+        table.insert("first", Entry::new("new".into(), MINUTE, now));
+        assert_eq!(table.rows.capacity(), capacity);
+        assert_eq!(table.live("first", now).unwrap().value, "new");
+    }
+
+    #[tokio::test]
+    async fn owned_and_borrowed_keys_survive_growth_and_compaction() {
+        let store = MemoryStore::default();
+        let keys: Vec<_> = (0..1000).map(|i| format!("artículo:{i}")).collect();
+        store
+            .put_many(keys.iter().map(|key| (key.clone(), key.clone())).collect(), MINUTE)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.many(&keys).await.unwrap(),
+            keys.iter().cloned().map(Some).collect::<Vec<_>>()
+        );
+        store.put(&keys[0], "updated".into(), MINUTE).await.unwrap();
+        for key in &keys[1..] {
+            assert!(store.forget(key).await.unwrap());
+        }
+        store.prune().await.unwrap();
+        assert_eq!(store.get(&keys[0]).await.unwrap().as_deref(), Some("updated"));
+        assert_eq!(store.entries().values.rows.len(), 1);
+    }
 
     #[tokio::test]
     async fn forgetting_a_peak_shortens_the_next_batch() {
@@ -297,7 +352,7 @@ mod tests {
         for key in 0..128 {
             store.put(&key.to_string(), "1".into(), Duration::ZERO).await.unwrap();
         }
-        assert!(store.entries().values.len() <= 64);
+        assert!(store.entries().values.rows.len() <= 64);
     }
 
     #[tokio::test]
@@ -314,7 +369,7 @@ mod tests {
     async fn lock_writes_sweep_expired_locks_without_value_writes() {
         let store = MemoryStore::default();
         store.put("live", "1".into(), MINUTE).await.unwrap();
-        let remaining = store.entries().value_sweep.remaining;
+        let remaining = store.entries().values.remaining;
         assert!(store.acquire_lock("held", "owner", MINUTE).await.unwrap());
         for key in 0..1024 {
             assert!(
@@ -325,8 +380,8 @@ mod tests {
             );
         }
 
-        assert_eq!(store.entries().value_sweep.remaining, remaining);
-        assert!(store.entries().locks.len() <= 64);
+        assert_eq!(store.entries().values.remaining, remaining);
+        assert!(store.entries().locks.rows.len() <= 64);
         assert!(!store.acquire_lock("held", "other", MINUTE).await.unwrap());
     }
 
@@ -338,17 +393,17 @@ mod tests {
         for key in 0..1024 {
             store.put(&key.to_string(), "1".into(), MINUTE).await.unwrap();
         }
-        let capacity = store.entries().values.capacity();
+        let capacity = store.entries().values.rows.capacity();
         for key in 0..1024 {
             store.touch(&key.to_string(), Duration::ZERO).await.unwrap();
         }
 
         store.prune().await.unwrap();
-        assert!(store.entries().values.capacity() < capacity / 2);
+        assert!(store.entries().values.rows.capacity() < capacity / 2);
         assert_eq!(store.get("live").await.unwrap().as_deref(), Some("1"));
 
         store.flush().await.unwrap();
-        assert_eq!(store.entries().values.capacity(), 0);
+        assert_eq!(store.entries().values.rows.capacity(), 0);
         assert_eq!(store.lock_owner("held").await.unwrap().as_deref(), Some("owner"));
     }
 
@@ -367,7 +422,7 @@ mod tests {
             store.put(&key.to_string(), "1".into(), MINUTE).await.unwrap();
         }
 
-        assert!(store.entries().values.len() < 80, "expired values were swept");
+        assert!(store.entries().values.rows.len() < 80, "expired values were swept");
         assert_eq!(store.get("79").await.unwrap().as_deref(), Some("1"));
     }
 
