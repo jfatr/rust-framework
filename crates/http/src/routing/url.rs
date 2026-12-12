@@ -1,4 +1,4 @@
-use std::fmt::Write;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use super::handler::{HandlerId, RouteHandler};
 use crate::context::{Context, Internals};
@@ -312,29 +312,33 @@ fn named<'a, K: AsRef<str>, V: RouteParam + 'a>(pairs: impl IntoIterator<Item = 
 }
 
 /// Percent-encode each segment of a wildcard parameter's value, keeping its slashes.
-pub(super) fn encode_path(path: &str) -> String {
-    path.split('/').map(encode_segment).collect::<Vec<_>>().join("/")
+pub(super) fn push_path(output: &mut String, path: &str) {
+    for (index, segment) in path.split('/').enumerate() {
+        if index != 0 {
+            output.push('/');
+        }
+        push_segment(output, segment);
+    }
 }
 
 pub fn encode_segment(segment: &str) -> String {
-    // Clients resolve `.` and `..` segments away, so they'd leave the route...
+    let mut encoded = String::new();
+    push_segment(&mut encoded, segment);
+    encoded
+}
+
+pub(super) fn push_segment(output: &mut String, segment: &str) {
+    const ENCODE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+
+    // Clients resolve literal dot segments away.
     match segment {
-        "." => return "%2E".to_owned(),
-        ".." => return "%2E%2E".to_owned(),
-        _ => {}
-    }
-
-    let mut encoded = String::with_capacity(segment.len());
-
-    for byte in segment.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(byte as char);
-        } else {
-            let _ = write!(encoded, "%{byte:02X}");
+        "." => output.push_str("%2E"),
+        ".." => output.push_str("%2E%2E"),
+        _ => {
+            output.reserve(segment.len());
+            output.extend(utf8_percent_encode(segment, ENCODE));
         }
     }
-
-    encoded
 }
 
 impl crate::http::Redirect {

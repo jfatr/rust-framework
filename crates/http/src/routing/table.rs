@@ -23,9 +23,9 @@ use super::dispatch::DomainParams;
 use super::domain::Domain;
 use super::handler::{HandlerId, RouteHandler};
 use super::model::__Parameter;
-use super::pattern::{Placeholder, Segment, encode_text};
+use super::pattern::{Placeholder, Segment, encode_text, needs_encoding};
 use super::router::{ANY, Route, ScopedBindings, Target, method_filter};
-use super::url::{Params, encode_path, encode_segment};
+use super::url::{Params, push_path, push_segment};
 use crate::context::{Context, Internals};
 use crate::error::{Error, Result, abort};
 use crate::head::Head;
@@ -419,6 +419,13 @@ fn fill<'a>(uri: &'a str, params: &mut Params<'_>) -> std::result::Result<String
     let mut omitted = None;
 
     for segment in uri.split('/').filter(|segment| !segment.is_empty()) {
+        // Braces need encoding too, so plain text cannot contain a placeholder.
+        if !segment.bytes().any(needs_encoding) {
+            path.reserve(1 + segment.len());
+            path.push('/');
+            path.push_str(segment);
+            continue;
+        }
         let Segment { text, placeholder } = Segment::parse(segment);
         let Some(Placeholder {
             name,
@@ -447,11 +454,11 @@ fn fill<'a>(uri: &'a str, params: &mut Params<'_>) -> std::result::Result<String
         }
         path.push('/');
         path.push_str(&encode_text(&text));
-        path.push_str(&if wildcard {
-            encode_path(&value)
+        if wildcard {
+            push_path(&mut path, &value);
         } else {
-            encode_segment(&value)
-        });
+            push_segment(&mut path, &value);
+        }
     }
 
     if path.is_empty() {

@@ -1261,6 +1261,19 @@ async fn file(Params(path): Params<String>) -> String {
 }
 
 #[tokio::test]
+async fn wildcard_urls_preserve_empty_segments_and_encode_each_value_once() {
+    let app = configure(|route| {
+        route.get("/files/{*path}", file);
+        route.get("/link", || async { laravel::url::route(file, "/a//./café +%2F?#/") });
+    })
+    .create();
+
+    app.get("/link")
+        .await
+        .assert_see("http://example.com:8000/files//a//%2E/caf%C3%A9%20%2B%252F%3F%23/");
+}
+
+#[tokio::test]
 async fn generated_urls_keep_dot_segment_parameters_on_their_route() {
     let app = configure(|route| {
         route.get("/files/{*path}", file);
