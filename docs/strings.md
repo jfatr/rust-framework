@@ -166,8 +166,6 @@ let ordered: Uuid = str::uuid7();            // a version 7 UUID, which sorts by
 let ulid: Ulid = str::ulid();                // a ULID, such as 01K7XRWX0E4CMFRGZ8F5T0XFJN
 ```
 
-When you need IDs before inserting a batch of rows, `str::uuid7_batch(1000)` returns a `Vec<Uuid>` of 1,000 IDs. It requests random bytes in groups and reads the clock for each ID. IDs created in the same millisecond sort in random order.
-
 Because `uuid7` and `ulid` embed a creation timestamp at the start, they sort chronologically and append cleanly to database B-tree indexes, making them a better choice for primary keys than random `uuid` values.
 
-`random` and `password` return a `String`, while `uuid`, `uuid7`, and `ulid` return typed `Uuid` and `Ulid` values (call `.to_string()` when you need a string representation). Both `Uuid` and `Ulid` work directly in models, queries, and route parameters. Models with a `Uuid` or `Ulid` [primary key](models.md#primary-keys) generate IDs automatically on creation, so you can omit the key when inserting rows.
+`random` and `password` return a `String`, while `uuid`, `uuid7`, and `ulid` return typed `Uuid` and `Ulid` values (call `.to_string()` when you need a string representation). Both `Uuid` and `Ulid` work directly in models, queries, and route parameters. Models with a `Uuid` or `Ulid` [primary key](models.md#primary-keys) generate IDs automatically on creation, so call `uuid7` or `ulid` directly only when generating identifiers outside a model key.

@@ -119,35 +119,6 @@ pub fn uuid7() -> Uuid {
     uuid::Builder::from_unix_timestamp_millis(milliseconds(), &random).into_uuid()
 }
 
-/// Generates a batch of version 7 UUIDs for an import. Each UUID gets its own
-/// timestamp and random bits, just like [`uuid7`].
-///
-/// ```
-/// let ids = laravel::str::uuid7_batch(100);
-/// assert_eq!(ids.len(), 100);
-/// ```
-///
-/// # Panics
-///
-/// Panics when the operating system can't provide random bytes or the vector exceeds its capacity limit.
-#[must_use]
-pub fn uuid7_batch(count: usize) -> Vec<Uuid> {
-    let mut ids = Vec::with_capacity(count);
-    // 25 random tails fit within getentropy's 256-byte limit.
-    let mut tails = [[0; 10]; 25];
-    while ids.len() < count {
-        let take = tails.len().min(count - ids.len());
-        let batch = &mut tails[..take];
-        getrandom::fill(batch.as_flattened_mut()).expect("the operating system couldn't provide random bytes");
-        ids.extend(
-            batch
-                .iter()
-                .map(|tail| uuid::Builder::from_unix_timestamp_millis(milliseconds(), tail).into_uuid()),
-        );
-    }
-    ids
-}
-
 /// Generates a ULID, a 26-character ID that holds the system time in milliseconds followed by
 /// random bits.
 ///
@@ -232,23 +203,6 @@ mod tests {
         }
         assert_eq!(password(0), "");
         assert_eq!(password(1).chars().count(), 1);
-    }
-
-    #[test]
-    fn uuid7_batches_cover_full_and_partial_random_buffers() {
-        for count in [0, 1, 24, 25, 26, 1000] {
-            let before = milliseconds();
-            let ids = uuid7_batch(count);
-            let after = milliseconds();
-            assert_eq!(ids.len(), count);
-            assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), count);
-            for id in ids {
-                assert_eq!(id.get_version_num(), 7);
-                assert_eq!(id.get_variant(), uuid::Variant::RFC4122);
-                let (seconds, nanos) = id.get_timestamp().unwrap().to_unix();
-                assert!((before..=after).contains(&(seconds * 1000 + u64::from(nanos / 1_000_000))));
-            }
-        }
     }
 
     #[test]

@@ -20,4 +20,4 @@
 //! through `&str`. See [Strings](https://github.com/laravel/rust-framework/blob/0.x/docs/strings.md).
 
 #[doc(inline)]
-pub use laravel_core::str::{Str, Ulid, Uuid, password, random, ulid, uuid, uuid7, uuid7_batch};
+pub use laravel_core::str::{Str, Ulid, Uuid, password, random, ulid, uuid, uuid7};
