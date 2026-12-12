@@ -336,6 +336,30 @@ async fn bodies_over_the_routes_limit_are_too_large() {
         .assert_status(413);
 }
 
+#[tokio::test]
+async fn loaded_json_is_normalized_in_order_after_method_spoofing() {
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.routes(|route: &mut Router| {
+                route.delete("/posts/1", |request: Request| async move {
+                    Json(request.parse::<serde_json::Map<String, Value>>().unwrap())
+                });
+            });
+        })
+        .with_middleware(|middleware, _| {
+            middleware.prepend(laravel::http::layer(tower::layer::util::Identity::new()));
+            middleware.prepend(ReadsInput);
+        })
+        .create();
+
+    app.post("/posts/1")
+        .json(json!({"_method": "DELETE", "name": "  Ada ", "note": "   ", "password": " x "}))
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({"_method": "DELETE", "name": "Ada", "note": null, "password": " x "}));
+}
+
 struct ReadsInput;
 
 impl Middleware for ReadsInput {

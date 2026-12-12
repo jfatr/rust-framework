@@ -521,18 +521,21 @@ impl Request {
     }
 
     pub(crate) fn add_transform(&mut self, transform: input::Transform) {
-        let mut applied = false;
-        if let Some(input) = self.input.get_mut()
-            && !input.is_empty()
-        {
-            transform.apply_input(Arc::make_mut(input));
-            applied = true;
-        }
+        self.add_transforms([transform]);
+    }
 
-        self.parts
-            .extensions
-            .get_or_insert_default::<Transforms>()
-            .push(transform);
+    pub(crate) fn add_transforms(&mut self, transforms: impl IntoIterator<Item = input::Transform>) {
+        let mut applied = false;
+        let registered = self.parts.extensions.get_or_insert_default::<Transforms>();
+        for transform in transforms {
+            if let Some(input) = self.input.get_mut()
+                && !input.is_empty()
+            {
+                transform.apply_input(Arc::make_mut(input));
+                applied = true;
+            }
+            registered.push(transform);
+        }
 
         if applied || (self.loaded.is_some() && self.input.get().is_none()) {
             self.publish_form_input();

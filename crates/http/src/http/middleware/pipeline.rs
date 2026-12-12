@@ -25,6 +25,7 @@ use super::{
     TrustProxies,
 };
 use crate::error::Result;
+use crate::http::input::Transform;
 use crate::http::{Request, Response};
 
 /// Code that runs around a request's handler, written as a type.
@@ -122,7 +123,7 @@ impl Next {
         Response::from_http(self.call(request).await)
     }
 
-    fn call(self, request: Request) -> BoxFuture<'static, axum::response::Response> {
+    fn call(self, mut request: Request) -> BoxFuture<'static, axum::response::Response> {
         use crate::context::Internals as _;
         crate::context::Context::with_current(|context| {
             if let Some(state) = context.request() {
@@ -130,7 +131,22 @@ impl Next {
             }
         });
 
-        let Self { chain, index, layer } = self;
+        let Self {
+            chain,
+            mut index,
+            layer,
+        } = self;
+        // After an async step, adjacent built-in input transforms can share one
+        // publication of the form input. Stop before any other middleware can see it.
+        if let Some(first) = chain.get(index).and_then(|step| step.input_transform()) {
+            index += 1;
+            let rest = std::iter::from_fn(|| {
+                let transform = chain.get(index)?.input_transform()?;
+                index += 1;
+                Some(transform.clone())
+            });
+            request.add_transforms(std::iter::once(first.clone()).chain(rest));
+        }
         match chain.get(index).map(Arc::clone) {
             Some(middleware) => middleware.call(
                 request,
@@ -154,6 +170,10 @@ impl fmt::Debug for Next {
 /// A [`Middleware`] with its type erased, which renders its error as the response.
 trait Chained: Send + Sync {
     fn call(&self, request: Request, next: Next) -> BoxFuture<'static, axum::response::Response>;
+
+    fn input_transform(&self) -> Option<&Transform> {
+        None
+    }
 
     /// Fast synchronous step used by [`ChainService`] for built-in global middleware to avoid
     /// per-middleware `BoxFuture` allocations and `Request::from_http` round-trips.
@@ -255,6 +275,14 @@ impl Chained for BuiltinSync {
             Self::SpoofMethods(m) => Erased(Arc::clone(m)).call(request, next),
             Self::TrimStrings(m) => Erased(Arc::clone(m)).call(request, next),
             Self::ConvertEmptyStringsToNull(m) => Erased(Arc::clone(m)).call(request, next),
+        }
+    }
+
+    fn input_transform(&self) -> Option<&Transform> {
+        match self {
+            Self::TrimStrings(m) => Some(&m.transform),
+            Self::ConvertEmptyStringsToNull(m) => Some(&m.transform),
+            _ => None,
         }
     }
 

@@ -28,7 +28,7 @@ use crate::str::Str;
 #[derive(Clone)]
 pub struct TrimStrings {
     except: Arc<[String]>,
-    transform: Transform,
+    pub(super) transform: Transform,
 }
 
 impl fmt::Debug for TrimStrings {
@@ -120,7 +120,7 @@ impl Middleware for TrimStrings {
 #[derive(Clone)]
 pub struct ConvertEmptyStringsToNull {
     except: Arc<[String]>,
-    transform: Transform,
+    pub(super) transform: Transform,
 }
 
 impl fmt::Debug for ConvertEmptyStringsToNull {
