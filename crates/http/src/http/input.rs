@@ -442,6 +442,14 @@ impl InputValue {
         }
     }
 
+    pub(crate) fn into_string(self) -> Option<String> {
+        match self.0 {
+            ValueRepr::InlineString { len, bytes } => Some(inline_utf8(&bytes, len).to_owned()),
+            ValueRepr::HeapString(text) => Some(text.into()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn into_object(self) -> Option<InputObject> {
         match self.0 {
             ValueRepr::EmptyObject => Some(InputObject::new()),
@@ -1642,42 +1650,44 @@ impl fmt::Debug for Transforms {
 }
 
 pub fn parse_form(query: &str) -> InputObject {
-    form_input(query.as_bytes())
+    form_input(query.as_bytes(), usize::MAX).unwrap_or_default()
 }
 
 /// Parse an `application/x-www-form-urlencoded` body of at most
 /// `max_fields` fields, since a field takes far more memory than the few
 /// bytes it may be sent in.
 pub fn parse_form_body(body: &[u8], max_fields: usize) -> Result<InputObject, Error> {
-    // The URL decoder ignores empty segments. Count before expanding nested keys.
-    if body.len() > max_fields
-        && body
-            .split(|&byte| byte == b'&')
-            .filter(|field| !field.is_empty())
-            .nth(max_fields)
-            .is_some()
-    {
-        return Err(too_many_fields(max_fields));
-    }
-
-    Ok(form_input(body))
+    form_input(body, max_fields).ok_or_else(|| too_many_fields(max_fields))
 }
 
-fn form_input(bytes: &[u8]) -> InputObject {
-    // A bracketed key may replace an earlier scalar. Choose the parser before
-    // decoding any fields. A bracket in a value only selects the more general parser.
-    let fields = url::form_urlencoded::parse(bytes);
-    if bytes.contains(&b'[')
-        || bytes
-            .split(|&byte| byte == b'%')
-            .skip(1)
-            .any(|part| matches!(part, [b'5', b'B' | b'b', ..]))
-    {
-        return from_json_map(parse_pairs(fields.into_owned()));
-    }
-
+/// Decode the form once into flat input, or `None` past `max_fields` fields.
+/// A name with a bracket may replace an earlier scalar, so the first one hands
+/// the general parser what is decoded so far, moved in order, and the rest of
+/// the form: nothing is decoded twice or held twice.
+fn form_input(bytes: &[u8], max_fields: usize) -> Option<InputObject> {
+    let mut fields = url::form_urlencoded::parse(bytes);
     let mut input = InputObject::new();
-    for (key, value) in fields {
+    let mut count = 0usize;
+
+    while let Some((key, value)) = fields.next() {
+        count += 1;
+        if count > max_fields {
+            return None;
+        }
+        if key.contains('[') {
+            let current = (key.into_owned(), value.into_owned());
+            let remaining = max_fields - count;
+            let rest: Vec<_> = fields.into_owned().take(remaining.saturating_add(1)).collect();
+            if rest.len() > remaining {
+                return None;
+            }
+            let decoded = input
+                .into_iter()
+                .map(|(name, value)| (name, value.into_string().expect("flat form values are strings")));
+            return Some(from_json_map(parse_pairs(
+                decoded.chain(std::iter::once(current)).chain(rest),
+            )));
+        }
         if !key.is_empty() {
             let value = match value {
                 Cow::Borrowed(text) => InputValue::string(text),
@@ -1686,7 +1696,7 @@ fn form_input(bytes: &[u8]) -> InputObject {
             input.insert(key.into_owned(), value);
         }
     }
-    input
+    Some(input)
 }
 
 pub fn too_many_fields(max_fields: usize) -> Error {
@@ -1903,6 +1913,8 @@ mod tests {
             "plain=1&last%5Bname%5D=value",
             "a=before&a[]=one&a[]=two&b[bad=ignored",
             "name=%5Bvalue%5D&other=[literal]",
+            "a=1&b=%41&&=x&a=3&a[k]=v&c=4",
+            "n=1&m=%E2%9C%93&t[]=x&t[]=y",
         ] {
             let expected = parse_pairs(url::form_urlencoded::parse(query.as_bytes()).into_owned());
             assert_eq!(to_json_map(&parse_form(query)), expected, "{query}");
@@ -1920,6 +1932,9 @@ mod tests {
         assert!(parse_form_body(b"a=1&a=2&=ignored", 2).is_err());
         let input = parse_form_body(b"a=1&&a=2&=ignored", 3).unwrap();
         assert_eq!(Value::Object(to_json_map(&input)), json!({"a": "2"}));
+        assert!(parse_form_body(b"a=1&b[]=2", 2).is_ok());
+        assert!(parse_form_body(b"a=1&b[]=2", 1).is_err());
+        assert!(parse_form_body(b"a=1&b[]=2&c=3", 2).is_err());
     }
 
     #[test]
