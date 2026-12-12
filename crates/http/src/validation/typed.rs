@@ -187,6 +187,15 @@ type NamePair = (usize, usize, usize, usize);
 
 fn is_wrapped_target<T>(target: &'static str) -> bool {
     let name = std::any::type_name::<T>();
+    // A single wrapper (including Serde's PhantomData seed) must end in
+    // the target followed by '>'. Leave nested names to the cache.
+    let Some(inner) = name.strip_suffix('>') else {
+        return name == target;
+    };
+    if !inner.ends_with('>') && !inner.ends_with(target) {
+        return name == target;
+    }
+
     let key = (
         name.as_ptr() as usize,
         name.len(),
@@ -2326,6 +2335,26 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("each reading reads only the items it reaches");
         assert_eq!(errors, MAX_READINGS + 1);
+    }
+
+    #[test]
+    fn unrelated_field_types_do_not_populate_the_wrapper_cache() {
+        let before = WRAPPED_TARGETS.with_borrow(HashMap::len);
+        assert!(!is_decimal_target::<std::marker::PhantomData<String>>());
+        assert!(!is_password_target::<Option<u32>>());
+        assert_eq!(WRAPPED_TARGETS.with_borrow(HashMap::len), before);
+    }
+
+    #[test]
+    fn password_names_still_require_a_supported_wrapper() {
+        use crate::hash::Password;
+
+        assert!(is_password_target::<Password>());
+        assert!(is_password_target::<Option<Box<Password>>>());
+        assert!(!is_password_target::<Vec<Password>>());
+        assert!(is_wrapped_target::<Vec<Password>>(
+            std::any::type_name::<Vec<Password>>()
+        ));
     }
 
     #[test]
