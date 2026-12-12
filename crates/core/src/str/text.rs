@@ -132,11 +132,17 @@ pub(super) fn word_wrap(value: &str, width: usize) -> String {
 }
 
 pub(super) fn squish(value: &str) -> String {
-    value
-        .split(|c: char| c.is_whitespace() || c == '\u{3164}' || c == '\u{1160}')
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let whitespace = |c: char| c.is_whitespace() || c == '\u{3164}' || c == '\u{1160}';
+    let value = value.trim_matches(whitespace);
+    // A long run of spaces between two words can collapse to one byte.
+    let mut result = String::with_capacity(value.len().min(64));
+    for word in value.split(whitespace).filter(|word| !word.is_empty()) {
+        if !result.is_empty() {
+            result.push(' ');
+        }
+        result.push_str(word);
+    }
+    result
 }
 
 pub(super) fn deduplicate(value: &str, character: char) -> String {
@@ -295,6 +301,9 @@ mod tests {
     #[case(" laravel   php  framework ", "laravel php framework")]
     #[case("laravel\t\tphp\n\nframework", "laravel php framework")]
     #[case("laravel\u{3164}\u{1160}php", "laravel php")]
+    #[case(" \t\u{3164}\u{1160}\n", "")]
+    #[case("\u{1160}Ana  García\u{3164}", "Ana García")]
+    #[case("👩‍💻  Dev", "👩‍💻 Dev")]
     #[case("", "")]
     fn squish_collapses_whitespace(#[case] value: &str, #[case] expected: &str) {
         assert_eq!(squish(value), expected);
