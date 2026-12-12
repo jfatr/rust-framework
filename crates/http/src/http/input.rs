@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::sync::{Arc, LazyLock};
 
@@ -1640,25 +1641,52 @@ impl fmt::Debug for Transforms {
     }
 }
 
-pub fn parse_form(query: &str) -> Map<String, Value> {
-    parse_pairs(fields(query.as_bytes()))
+pub fn parse_form(query: &str) -> InputObject {
+    form_input(query.as_bytes())
 }
 
 /// Parse an `application/x-www-form-urlencoded` body of at most
 /// `max_fields` fields, since a field takes far more memory than the few
 /// bytes it may be sent in.
-pub fn parse_form_body(body: &[u8], max_fields: usize) -> Result<Map<String, Value>, Error> {
-    let pairs: Vec<(String, String)> = fields(body).take(max_fields.saturating_add(1)).collect();
-
-    if pairs.len() > max_fields {
+pub fn parse_form_body(body: &[u8], max_fields: usize) -> Result<InputObject, Error> {
+    // The URL decoder ignores empty segments. Count before expanding nested keys.
+    if body.len() > max_fields
+        && body
+            .split(|&byte| byte == b'&')
+            .filter(|field| !field.is_empty())
+            .nth(max_fields)
+            .is_some()
+    {
         return Err(too_many_fields(max_fields));
     }
 
-    Ok(parse_pairs(pairs))
+    Ok(form_input(body))
 }
 
-fn fields(form: &[u8]) -> impl Iterator<Item = (String, String)> {
-    url::form_urlencoded::parse(form).map(|(name, value)| (name.into_owned(), value.into_owned()))
+fn form_input(bytes: &[u8]) -> InputObject {
+    // A bracketed key may replace an earlier scalar. Choose the parser before
+    // decoding any fields. A bracket in a value only selects the more general parser.
+    let fields = url::form_urlencoded::parse(bytes);
+    if bytes.contains(&b'[')
+        || bytes
+            .split(|&byte| byte == b'%')
+            .skip(1)
+            .any(|part| matches!(part, [b'5', b'B' | b'b', ..]))
+    {
+        return from_json_map(parse_pairs(fields.into_owned()));
+    }
+
+    let mut input = InputObject::new();
+    for (key, value) in fields {
+        if !key.is_empty() {
+            let value = match value {
+                Cow::Borrowed(text) => InputValue::string(text),
+                Cow::Owned(text) => InputValue::from_owned_string(text),
+            };
+            input.insert(key.into_owned(), value);
+        }
+    }
+    input
 }
 
 pub fn too_many_fields(max_fields: usize) -> Error {
@@ -1671,6 +1699,12 @@ pub fn parse_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Map<Str
     let mut input = Value::Object(Map::new());
 
     for (key, value) in pairs {
+        if !key.contains('[') {
+            if !key.is_empty() {
+                insert(&mut input, key, std::iter::empty(), value);
+            }
+            continue;
+        }
         let Some(segments) = key_segments(&key) else { continue };
         let mut segments = segments.into_iter();
         let Some(first) = segments.next().filter(|first| !first.is_empty()) else {
@@ -1695,7 +1729,8 @@ pub fn key_segments(key: &str) -> Option<Vec<String>> {
         return Some(vec![key.to_owned()]);
     };
 
-    let mut segments = vec![key[..bracket].to_owned()];
+    let mut segments = Vec::with_capacity(2);
+    segments.push(key[..bracket].to_owned());
     let mut rest = &key[bracket..];
 
     while let Some(stripped) = rest.strip_prefix('[') {
@@ -1839,11 +1874,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn flat_fields_keep_the_first_position_and_last_value_of_a_decoded_name() {
+        let input = parse_form("a=old&b=hello+world&%61=%E2%9C%93&empty&=ignored&c=abcdefghijklmnopqrstuvwxyz");
+
+        assert!(input.keys().map(String::as_str).eq(["a", "b", "empty", "c"]));
+        assert_eq!(
+            Value::Object(to_json_map(&input)),
+            json!({"a": "✓", "b": "hello world", "empty": "", "c": "abcdefghijklmnopqrstuvwxyz"})
+        );
+    }
+
+    #[test]
+    fn encoded_brackets_can_replace_an_earlier_field_in_either_direction() {
+        let input = parse_form("a=old&b%5B%5D=one&a%5bname%5D=Taylor&b=last");
+
+        assert_eq!(
+            Value::Object(to_json_map(&input)),
+            json!({"a": {"name": "Taylor"}, "b": "last"})
+        );
+    }
+
+    #[test]
+    fn url_decoding_matches_the_general_parser_for_flat_and_nested_input() {
+        for query in [
+            "name=first&na%6De=last&empty&=ignored",
+            "a=%FF&b=one+two&c=x%26y%3Dz&d=%25",
+            "plain=1&last%5bname%5d=value",
+            "plain=1&last%5Bname%5D=value",
+            "a=before&a[]=one&a[]=two&b[bad=ignored",
+            "name=%5Bvalue%5D&other=[literal]",
+        ] {
+            let expected = parse_pairs(url::form_urlencoded::parse(query.as_bytes()).into_owned());
+            assert_eq!(to_json_map(&parse_form(query)), expected, "{query}");
+            assert_eq!(
+                to_json_map(&parse_form_body(query.as_bytes(), 8).unwrap()),
+                expected,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn field_limits_count_duplicates_and_unnamed_fields_before_filtering() {
+        assert!(parse_form_body(b"&&", 0).unwrap().is_empty());
+        assert!(parse_form_body(b"a=1&a=2&=ignored", 2).is_err());
+        let input = parse_form_body(b"a=1&&a=2&=ignored", 3).unwrap();
+        assert_eq!(Value::Object(to_json_map(&input)), json!({"a": "2"}));
+    }
+
+    #[test]
     fn parses_flat_and_bracketed_keys() {
         let input = parse_form("name=Taylor&tags[]=a&tags[]=b&user[address][city]=Little+Rock&empty=");
 
         assert_eq!(
-            Value::Object(input),
+            Value::Object(to_json_map(&input)),
             json!({
                 "name": "Taylor",
                 "tags": ["a", "b"],
@@ -1857,7 +1941,7 @@ mod tests {
     fn fields_without_a_name_are_dropped() {
         let input = parse_form("name=Taylor&=x&[role]=admin&[]=y");
 
-        assert_eq!(Value::Object(input), json!({ "name": "Taylor" }));
+        assert_eq!(Value::Object(to_json_map(&input)), json!({ "name": "Taylor" }));
     }
 
     #[test]
@@ -1868,7 +1952,7 @@ mod tests {
 
         assert!(input.contains_key("ok"));
         assert!(!input.contains_key("deep"));
-        assert_eq!(input.get("name"), Some(&json!("Taylor")));
+        assert_eq!(input.get("name").and_then(InputValue::as_str), Some("Taylor"));
     }
 
     #[test]
