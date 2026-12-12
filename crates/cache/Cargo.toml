@@ -28,6 +28,7 @@ laravel_core.workspace = true
 laravel_redis.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
+hashbrown.workspace = true
 hex.workspace = true
 http.workspace = true
 jiff.workspace = true

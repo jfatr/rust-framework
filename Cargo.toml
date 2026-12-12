@@ -281,6 +281,7 @@ email_address = { version = "0.2.9", default-features = false }
 fake = "5.1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"
+hashbrown = { version = "0.17", default-features = false }
 hex = "0.4"
 hmac = "0.13"
 http = "1"

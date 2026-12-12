@@ -2501,6 +2501,7 @@ dependencies = [
  "axum",
  "futures-util",
  "getrandom 0.4.3",
+ "hashbrown",
  "hex",
  "hmac",
  "http",
