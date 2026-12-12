@@ -1781,6 +1781,37 @@ impl ValidationRule for PostalCode {
 }
 ```
 
+Return `Ok(())` to accept the value, or `Err(field.reject(message))` to reject it. Laravel fills in these placeholders in your rule's message:
+
+| Placeholder | Value |
+| --- | --- |
+| `:attribute` | The field's label, or its name in words, so `postal_code` reads "postal code" |
+| `:Attribute`, `:ATTRIBUTE` | The same name with its first letter capitalized, or in capitals |
+| `:index`, `:position` | For an item in a list, its index from 0, or its position from 1 |
+
+To add placeholders of your own, build a `Message` and give each placeholder a value with `with`. For example, the `PostalCode` rule might name the country whose format the postal code doesn't match:
+
+```rust
+use laravel::validation::Message;
+
+return Err(field.reject(
+    Message::new("The :attribute doesn't match the format for :country.")
+        .with("country", country),
+));
+```
+
+To replace a custom rule's message for one field, chain `.message(...)` onto the rule, just as you would for a built-in rule. The replacement may use your rule's placeholders too:
+
+```rust
+#[validate(required, Slug.message("Choose a valid :attribute."))]
+slug: String,
+```
+
+Like most built-in rules, a custom rule skips missing fields, blank strings, and `null` on nullable fields. To check those values too, return `true` from the rule's `implicit` method.
+
+<a name="deserializing-field-values"></a>
+#### Deserializing field values
+
 If your rule compares several values in an object, you may use `deserialize` to read the object as a struct. For example, a price range may arrive as numbers in JSON or as text from a form. Laravel accepts both when decoding the minimum and maximum as integers:
 
 ```rust
@@ -1809,34 +1840,6 @@ impl ValidationRule for Ordered {
     }
 }
 ```
-
-Return `Ok(())` to accept the value, or `Err(field.reject(message))` to reject it. Laravel fills in these placeholders in your rule's message:
-
-| Placeholder | Value |
-| --- | --- |
-| `:attribute` | The field's label, or its name in words, so `postal_code` reads "postal code" |
-| `:Attribute`, `:ATTRIBUTE` | The same name with its first letter capitalized, or in capitals |
-| `:index`, `:position` | For an item in a list, its index from 0, or its position from 1 |
-
-To add placeholders of your own, build a `Message` and give each placeholder a value with `with`. For example, the `PostalCode` rule might name the country whose format the postal code doesn't match:
-
-```rust
-use laravel::validation::Message;
-
-return Err(field.reject(
-    Message::new("The :attribute doesn't match the format for :country.")
-        .with("country", country),
-));
-```
-
-To replace a custom rule's message for one field, chain `.message(...)` onto the rule, just as you would for a built-in rule. The replacement may use your rule's placeholders too:
-
-```rust
-#[validate(required, Slug.message("Choose a valid :attribute."))]
-slug: String,
-```
-
-Like most built-in rules, a custom rule skips missing fields, blank strings, and `null` on nullable fields. To check those values too, return `true` from the rule's `implicit` method.
 
 <a name="async-rules"></a>
 ### Asynchronous checks
