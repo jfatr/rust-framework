@@ -275,6 +275,11 @@ pub(crate) enum Wait {
 }
 
 impl Select {
+    /// Fetch only the rows a single-result query needs, without widening an existing limit.
+    pub(crate) fn cap_limit(&mut self, maximum: u64) {
+        self.limit = Some(self.limit.map_or(maximum, |limit| limit.min(maximum)));
+    }
+
     /// Whether the query only reads its source's rows, so a union compiles without a derived table.
     pub(crate) fn only_reads_from(&self) -> bool {
         !self.distinct

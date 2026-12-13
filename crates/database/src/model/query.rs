@@ -465,7 +465,9 @@ impl<M: Model> Builder<M> {
         &self,
         column: Column<C, T>,
     ) -> BoxFuture<'static, Result<Option<T>>> {
-        let values = self.clone().limit(1).pluck(column);
+        let mut query = self.clone();
+        query.select.cap_limit(1);
+        let values = query.pluck(column);
         Box::pin(async move { Ok(values.await?.into_iter().next()) })
     }
 
@@ -483,8 +485,7 @@ impl<M: Model> Builder<M> {
         let query = self.clone();
         async move {
             let mut prepared = prepared_rows(&query, location)?;
-            let limit = prepared.rows.select.limit.map_or(2, |existing| existing.min(2));
-            prepared.rows.select.limit = Some(limit);
+            prepared.rows.select.cap_limit(2);
             let (mut rows, reader) = prepared.rows.rows().await?;
             match (rows.pop(), rows.is_empty()) {
                 (Some(row), true) => {

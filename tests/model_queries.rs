@@ -271,7 +271,30 @@ async fn scopes_and_negated_column_helpers_filter_models_and_tables(app: Applica
     .await
 }
 
+async fn single_row_reads_respect_smaller_limits(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        let ids = create_songs().await?;
+        let songs = db::table("songs").select(["title"]).order_by("id").limit(0);
+        let models = Song::query().order_by(Song::id).limit(0);
+        assert!(songs.get::<String>().await?.is_empty());
+        assert_eq!(songs.first::<String>().await?, None);
+        assert_eq!(songs.find::<String>(ids[0]).await?, None);
+        assert_eq!(songs.value::<String>("title").await?, None);
+        assert!(songs.sole::<String>().await.unwrap_err().is::<db::RecordNotFound>());
+        assert!(models.first().await?.is_none());
+        assert!(models.find(ids[0]).await?.is_none());
+        assert_eq!(models.value(Song::title).await?, None);
+
+        let one = songs.limit(1).offset(1);
+        assert_eq!(one.sole::<String>().await?, "Two");
+        assert_eq!(models.limit(1).offset(1).sole().await?.title, "Two");
+        Ok(())
+    })
+    .await
+}
+
 on_each_database! {
+    single_row_reads_respect_smaller_limits => "laravel_single_row_limits",
     typed_columns_compare_with_subqueries => "laravel_model_subqueries",
     unions_of_model_queries_pluck_typed_columns => "laravel_model_union_pluck",
     grouped_model_queries_check_existence => "laravel_model_grouped_exists",

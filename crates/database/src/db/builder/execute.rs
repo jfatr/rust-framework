@@ -270,7 +270,9 @@ impl Builder {
     /// doesn't decode into `T`.
     #[track_caller]
     pub fn value<T: Decode + Send + 'static>(&self, column: impl IntoColumn) -> BoxFuture<'static, Result<Option<T>>> {
-        let values = self.clone().limit(1).pluck::<Option<T>>(column);
+        let mut query = self.clone();
+        query.select.cap_limit(1);
+        let values = query.pluck::<Option<T>>(column);
         Box::pin(async move { Ok(values.await?.into_iter().next().flatten()) })
     }
 
@@ -1209,7 +1211,7 @@ impl<M> Builder<M> {
     /// Run the query and return its first row, with what maps it.
     #[track_caller]
     pub(crate) fn first_row(mut self) -> impl Future<Output = Result<Option<(Row, RowReader)>>> + use<M> {
-        self.select.limit = Some(1);
+        self.select.cap_limit(1);
         self.query_ref(self.call_site()).first_row()
     }
 
@@ -1310,7 +1312,7 @@ impl<M> Builder<M> {
 
     fn limited(&self, limit: u64) -> Select {
         let mut query = self.select.clone();
-        query.limit = Some(limit);
+        query.cap_limit(limit);
         query
     }
 }
