@@ -168,7 +168,7 @@ fn app() -> Application {
                         (http::StatusCode::NO_CONTENT, "unexpected")
                     });
                     route.get("/download", || async {
-                        laravel::http::Download::new("Résumé 2026.pdf", "%PDF")
+                        laravel::http::Download::new("Résumé 2026.pdf", &b"%PDF-1.7\n%\xff\x00\xfe"[..])
                     });
                     route.get("/report", || async {
                         laravel::http::Download::new("report; final.csv", "total\n42")
@@ -1471,6 +1471,7 @@ async fn downloads_are_asserted_by_their_exact_file_name() {
 
     let download = app.get("/download").await;
     download.assert_ok().assert_download("Résumé 2026.pdf");
+    assert_eq!(download.bytes().as_ref(), b"%PDF-1.7\n%\xff\x00\xfe");
     app.get("/report").await.assert_download("report; final.csv");
     let other_name = failure(|| {
         download.assert_download("Resume 2026.pdf");

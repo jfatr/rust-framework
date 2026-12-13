@@ -279,6 +279,11 @@ impl TestResponse {
         decrypted.unwrap_or_else(|| cookie.value().to_owned())
     }
 
+    /// The response's raw body, borrowed without copying or decoding it.
+    pub const fn bytes(&self) -> &Bytes {
+        &self.body
+    }
+
     /// The response's body as text, with invalid UTF-8 replaced by `�`.
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
