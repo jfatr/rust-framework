@@ -321,6 +321,7 @@ impl Failed {
             .0
             .clone()
             .select(Self::COLUMNS)
+            .use_write_connection()
             .order_by(col("id").desc())
             .get()
             .await?;

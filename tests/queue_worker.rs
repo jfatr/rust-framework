@@ -1089,6 +1089,39 @@ mod sqlite {
     }
 
     #[tokio::test]
+    async fn retry_all_uses_the_writers_failed_jobs_even_when_a_replica_lags() {
+        let (_primary, writer) = sqlite("retry-primary");
+        let (_replica, reader) = sqlite("retry-replica");
+        let primary = application(&writer).await;
+        let replica = application(&reader).await;
+
+        // The replica still lists a forgotten job and hasn't seen the new failure.
+        for app in [&primary, &replica] {
+            dispatch(app, Flaky { id: 1, failures: 9 }).await;
+            statement(app, "UPDATE jobs SET attempts = 2").await;
+            work(app, "").await.assert_successful();
+        }
+        let current = failed(&primary).await[0].job_id.clone();
+        let stale = failed(&replica).await[0].job_id.clone();
+        let app = Application::configure()
+            .replace_env(Env::default())
+            .with_config(move |config, _| {
+                config.database.default = "primary".into();
+                let connection = ConnectionConfig::new(writer).read(laravel::config::database::Endpoint::new(reader));
+                config.database.add_connection("primary", connection);
+            })
+            .create();
+
+        app.command("queue:retry all")
+            .await
+            .assert_successful()
+            .assert_error_output_contains(&format!("Failed job `{current}` retried."))
+            .assert_error_output_missing(&stale);
+        assert!(failed(&primary).await.is_empty());
+        assert_eq!(rows(&primary).await.len(), 1);
+    }
+
+    #[tokio::test]
     async fn failed_jobs_can_be_listed_retried_forgotten_and_flushed() {
         let (_directory, url) = sqlite("queue-failed");
         let app = application(url).await;
