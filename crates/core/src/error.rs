@@ -1058,6 +1058,39 @@ pub fn abort_unless(condition: bool, status: impl IntoStatusCode) -> Result<()> 
     abort_if(!condition, status)
 }
 
+/// Like [`abort_if`], with a message shown for client errors.
+///
+/// # Errors
+///
+/// Returns an HTTP error with the given status and message when `condition` is true.
+///
+/// # Panics
+///
+/// Panics if the status is invalid, even when the condition is false.
+#[track_caller]
+pub fn abort_if_with(condition: bool, status: impl IntoStatusCode, message: impl Into<String>) -> Result<()> {
+    let status = status.into_status_code();
+    if condition {
+        Err(abort_with(status, message))
+    } else {
+        Ok(())
+    }
+}
+
+/// Like [`abort_unless`], with a message shown for client errors.
+///
+/// # Errors
+///
+/// Returns an HTTP error with the given status and message when `condition` is false.
+///
+/// # Panics
+///
+/// Panics if the status is invalid, even when the condition is true.
+#[track_caller]
+pub fn abort_unless_with(condition: bool, status: impl IntoStatusCode, message: impl Into<String>) -> Result<()> {
+    abort_if_with(!condition, status, message)
+}
+
 /// Creates a `500` error whose message is for developers, as [`Error::msg`] does.
 #[track_caller]
 pub fn fail(message: impl Into<String>) -> Error {
@@ -1384,6 +1417,26 @@ mod tests {
     #[should_panic(expected = "`42` isn't an HTTP status code")]
     fn abort_if_checks_the_status_even_when_it_passes() {
         let _ = abort_if(false, 42);
+    }
+
+    #[test]
+    fn conditional_aborts_keep_the_status_and_message() {
+        abort_if_with(false, 409, "Already submitted.").unwrap();
+        abort_unless_with(true, 409, "Already submitted.").unwrap();
+
+        for error in [
+            abort_if_with(true, 409, "Already submitted.").unwrap_err(),
+            abort_unless_with(false, StatusCode::CONFLICT, String::from("Already submitted.")).unwrap_err(),
+        ] {
+            assert_eq!(error.status(), StatusCode::CONFLICT);
+            assert_eq!(error.to_string(), "Already submitted.");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "`42` isn't an HTTP status code")]
+    fn abort_unless_with_checks_the_status_even_when_it_passes() {
+        let _ = abort_unless_with(true, 42, "Invalid status.");
     }
 
     #[test]

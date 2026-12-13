@@ -242,6 +242,13 @@ pub async fn edit(
 }
 ```
 
+Use `abort_if_with` or `abort_unless_with` to include a message, just as you would with `abort_with`:
+
+```rust
+laravel::abort_if_with(post.is_locked, 409, "This post is locked.")?;
+laravel::abort_unless_with(post.user_id == user.id, 403, "Only the author can edit this post.")?;
+```
+
 For reusable permission checks across multiple handlers, a [policy](authorization.md) is usually clearer than repeating conditions in each handler.
 
 <a name="headers"></a>

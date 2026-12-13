@@ -61,7 +61,10 @@ pub use crate::config::config;
 pub use crate::container::resolve;
 pub use crate::context::{once, once_for};
 pub use crate::enums::Enum;
-pub use crate::error::{Error, ErrorContext, OrAbort, Result, abort, abort_if, abort_unless, abort_with, report};
+pub use crate::error::{
+    Error, ErrorContext, OrAbort, Result, abort, abort_if, abort_if_with, abort_unless, abort_unless_with, abort_with,
+    report,
+};
 
 /// The framework's version, which every crate of the framework shares.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
