@@ -176,8 +176,22 @@ impl Urls {
     fn url(&self, page: &str) -> String {
         let fragment_start = self.path.find('#').unwrap_or(self.path.len());
         let (base, fragment) = self.path.split_at(fragment_start);
-        let mut url = base.to_owned();
-        let mut separator = if base.contains('?') { '&' } else { '?' };
+        let mut url = String::with_capacity(base.len());
+        let mut separator = '?';
+        if let Some((path, query)) = base.split_once('?') {
+            url.push_str(path);
+            // Replace the old page or cursor without re-encoding the other parameters.
+            for pair in query.split('&') {
+                if url::form_urlencoded::parse(pair.as_bytes()).any(|(name, _)| name == self.name) {
+                    continue;
+                }
+                url.push(separator);
+                url.push_str(pair);
+                separator = '&';
+            }
+        } else {
+            url.push_str(base);
+        }
         let parameters = self.query.iter().map(|(key, value)| (key.as_str(), value.as_str()));
         for (key, value) in parameters.chain([(self.name.as_str(), page)]) {
             url.push(separator);

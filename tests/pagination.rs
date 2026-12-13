@@ -349,6 +349,52 @@ async fn page_urls_keep_the_query_string_when_asked() {
 }
 
 #[test]
+fn page_links_replace_the_page_in_a_custom_path() {
+    let page = Paginator::new(vec![1], 3, 1, 1)
+        .with_path("/users?page=1&tag=a%20b&&%70age=9&tag=c+d#list?page=4")
+        .appends([("sort", "name")]);
+    assert_eq!(
+        page.next_page_url().as_deref(),
+        Some("/users?tag=a%20b&&tag=c+d&sort=name&page=2#list?page=4")
+    );
+    let page = Paginator::new(vec![1], 3, 1, 1).with_path("/users?page=1");
+    assert_eq!(page.url(3), "/users?page=3");
+    assert_eq!(page.with_path("/users?tag=x&").url(2), "/users?tag=x&&page=2");
+}
+
+#[tokio::test]
+async fn page_links_replace_only_their_own_parameter() -> laravel::Result<()> {
+    let mut connection = ConnectionConfig::new("sqlite::memory:");
+    connection.max_connections = 1;
+    cursor_app(connection)
+        .scope(async || {
+            seed_articles().await?;
+            let simple = headlines()
+                .simple_paginate::<Headline>(2)
+                .page_name("article page")
+                .await?
+                .with_path("/articles?page=4&article+page=1");
+            assert_eq!(
+                simple.next_page_url().as_deref(),
+                Some("/articles?page=4&article%20page=2")
+            );
+
+            let first = headlines()
+                .cursor_paginate::<Headline>(2)
+                .cursor_name("after")
+                .await?
+                .with_path("/articles?after=old&cursor=other#news");
+            let cursor = first.next_cursor().unwrap();
+            assert_eq!(
+                first.next_page_url().unwrap(),
+                format!("/articles?cursor=other&after={cursor}#news")
+            );
+            Ok(())
+        })
+        .await
+}
+
+#[test]
 fn next_page_urls_keep_the_fragment_after_the_query() {
     let page = Paginator::new(vec![1], 2, 1, 1).with_path("/users#list");
     assert_eq!(page.next_page_url().as_deref(), Some("/users?page=2#list"));
