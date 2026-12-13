@@ -650,6 +650,22 @@ impl<M> Builder<M> {
         self.query_ref(self.call_site()).count()
     }
 
+    /// Pagination counts the result rows, including a single aggregate row over an empty input.
+    pub(crate) fn pagination_count(&self) -> impl Future<Output = Result<u64>> + use<M> {
+        let mut query = self.clone().without_limit().without_offset();
+        if query.select.group_by.is_empty()
+            && query.select.having.is_empty()
+            && !query.select.distinct
+            && query.select.columns.iter().any(|item| selects_aggregate(&item.expr))
+        {
+            query.select.order_by.clear();
+            // Only the shape of the result matters. COUNT(*) also yields one row on empty input.
+            query.select.columns = vec![col("*").count().alias("aggregate_value")];
+            query = query.wrapped("aggregate_table");
+        }
+        query.count()
+    }
+
     /// Return the smallest value of a column, or `None` when no row matches.
     ///
     /// # Errors
@@ -1409,6 +1425,19 @@ fn unique_output_names(columns: &mut [Selection]) {
         {
             item.alias = aliases.next();
         }
+    }
+}
+
+/// An aggregate in the select list collapses rows even without GROUP BY. An aggregate
+/// in a scalar subquery only collapses the subquery's rows.
+fn selects_aggregate(expr: &Expr) -> bool {
+    match &expr.0 {
+        ExprKind::Aggregate(..) => true,
+        ExprKind::Binary(left, _, right) | ExprKind::CosineDistance(left, right) => {
+            selects_aggregate(left) || selects_aggregate(right)
+        }
+        ExprKind::Function(_, inner) | ExprKind::JsonLength(inner) => selects_aggregate(inner),
+        _ => false,
     }
 }
 

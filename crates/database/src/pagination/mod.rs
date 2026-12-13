@@ -759,7 +759,7 @@ where
         let pages = Pages::new(urls, requested.as_deref(), per_page);
         Box::pin(async move {
             // The page sets its own limit and offset, so the count leaves the query's out...
-            let total = query.clone().without_limit().without_offset().count().await?;
+            let total = query.pagination_count().await?;
 
             let items = match pages.fetched_offset() {
                 Some(offset) if offset < total => {

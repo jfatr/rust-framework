@@ -34,6 +34,34 @@ async fn orders() -> laravel::Result<()> {
     Ok(())
 }
 
+async fn paginate_aggregate_rows(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        orders().await?;
+        let revenue = db::table("orders").select([col("total").sum().alias("revenue")]);
+        let page = revenue.paginate::<i64>(1).await?;
+        assert_eq!(page.items(), &[490]);
+        assert_eq!(page.total(), 1);
+        assert!(page.next_page_url().is_none());
+
+        // An aggregate produces one row even if the filter matches no orders.
+        let empty = db::table("orders")
+            .filter(col("total").gt(1000))
+            .select([col("*").count().alias("orders")]);
+        let page = empty.paginate::<i64>(10).await?;
+        assert_eq!(page.total(), 1);
+        assert_eq!(page.items(), &[0]);
+
+        let adjusted = db::table("orders").select([(col("total").sum() + 1).alias("adjusted")]);
+        assert_eq!(adjusted.paginate::<i64>(1).await?.total(), 1);
+        let repeated = db::table("orders").select([col("total").sum(), col("total").sum()]);
+        let page = repeated.paginate::<(i64, i64)>(1).await?;
+        assert_eq!(page.total(), 1);
+        assert_eq!(page.items(), &[(490, 490)]);
+        Ok(())
+    })
+    .await
+}
+
 async fn count_reads_the_rows_a_query_with_having_but_no_grouping_returns(app: Application) -> laravel::Result<()> {
     app.scope(async || {
         orders().await?;
@@ -231,5 +259,6 @@ on_each_database! {
     aggregates_of_derived_queries_read_qualified_columns_inside_expressions => "laravel_aggregates_derived",
     aggregates_of_a_union_read_its_rows_when_its_first_query_is_grouped => "laravel_aggregates_union",
     aggregates_of_a_union_read_columns_any_member_qualifies => "laravel_aggregates_union_qualified",
+    paginate_aggregate_rows => "laravel_paginate_aggregate_rows",
     queries_order_by_a_subquerys_value => "laravel_aggregates_subquery_order",
 }
