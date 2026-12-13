@@ -1705,6 +1705,10 @@ pub struct StoreOrder {
 
 Rules you add in code, for example in a [`rules` function](#adding-rules-from-the-request), work on the request's input directly, so they name fields as the request sends them (like `"phoneNumber"`).
 
+Conditional rules can compare a field with several values. For example, `required_if(status, "shipped", "delivered")` requires a value for either status. `prohibited_unless(status, "shipped", "delivered")` prohibits a value for every other status.
+
+When building rules in code, use `Rule::prohibited_unless("status", RuleCondition::any_of(["shipped", "delivered"]))` with `laravel::validation::RuleCondition`. Passing an array directly compares the field with the entire array.
+
 The value a rule compares with must match exactly, so `required_if(country, "US")` doesn't apply when the request sends `"us"`.
 
 Booleans and numbers are more forgiving. HTML forms send every value as text, so a checked checkbox arrives as `"on"` rather than `true`. Laravel accounts for this, so `required_if(enabled, true)` applies whether a JSON client sends `true` or a form sends `"on"`. In the same way, `required_if(count, 2)` matches both `2` and `"2"`.
