@@ -94,7 +94,7 @@ pub(crate) fn compile(driver: Driver, statement: Statement<'_>) -> Result<Sql> {
         Statement::Select(query) => compiler.select(query)?,
         Statement::Exists(query) => {
             compiler.sql.push_str("select exists(");
-            compiler.select(query)?;
+            compiler.exists_query(query)?;
             compiler.sql.push_str(") as ");
             compiler.identifier("exists");
         }
@@ -577,7 +577,30 @@ impl Compiler<'_> {
 
     fn exists(&mut self, query: &Select, negated: bool) -> Result<()> {
         self.sql.push_str(if negated { "not exists " } else { "exists " });
-        self.parenthesized(|compiler| compiler.select(query))
+        self.parenthesized(|compiler| compiler.exists_query(query))
+    }
+
+    fn exists_query(&mut self, query: &Select) -> Result<()> {
+        // SQLite and MySQL can discard DISTINCT inside EXISTS, making OFFSET skip duplicate rows.
+        if matches!(self.driver, Driver::Sqlite | Driver::MySql) && query.distinct && query.offset.unwrap_or(0) > 0 {
+            let mut named;
+            let source = if self.driver == Driver::MySql {
+                // A nested EXISTS may still contain stars whose output names are unknown here.
+                if super::execute::overlapping_stars(query) {
+                    return self.select(query);
+                }
+                named = query.clone();
+                super::execute::unique_output_names(&mut named.columns);
+                &named
+            } else {
+                query
+            };
+            self.sql.push_str("select 1 from ");
+            self.parenthesized(|compiler| compiler.select(source))?;
+            self.sql.push_str(" as laravel_exists");
+            return Ok(());
+        }
+        self.select(query)
     }
 
     /// Write the left side of a comparison, and decide how the values compared with it bind.

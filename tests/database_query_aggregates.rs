@@ -222,7 +222,32 @@ async fn union_aggregates_read_joined_columns_by_position(app: Application) -> l
     .await
 }
 
+async fn distinct_exists_after_offset(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        orders().await?;
+        let totals = db::table("orders").select(["total"]).distinct();
+        assert_eq!(totals.count().await?, 3);
+        let ids = pairs().select(["orders.id", "peer.id"]).distinct();
+        assert!(ids.clone().offset(5).exists().await?);
+        assert!(!ids.offset(6).exists().await?);
+        assert!(pairs().distinct().offset(5).exists().await?);
+        assert!(!pairs().distinct().offset(6).exists().await?);
+        assert!(totals.clone().offset(2).exists().await?);
+        let past_end = totals.offset(3);
+        assert!(past_end.get::<i64>().await?.is_empty());
+        assert!(!past_end.exists().await?);
+        assert_eq!(
+            db::table("orders").filter(db::exists(past_end.clone())).count().await?,
+            0
+        );
+        assert_eq!(db::table("orders").filter(!db::exists(past_end)).count().await?, 4);
+        Ok(())
+    })
+    .await
+}
+
 on_each_database! {
+    distinct_exists_after_offset => "laravel_distinct_exists_after_offset",
     joined_aggregates_resolve_sources_and_aliases => "laravel_agg_join_alias",
     duplicate_column_names_do_not_change_aggregate_rows => "laravel_agg_duplicate",
     limited_joined_models_aggregate_their_own_columns => "laravel_agg_join_model",

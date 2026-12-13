@@ -415,8 +415,20 @@ impl QueryRef<'_> {
         if query.columns.is_empty() {
             query.columns = query.group_by.iter().cloned().map(Selection::from).collect();
         }
-        let query = self.prepare(Statement::Exists(&query));
-        async move { Ok(query.scalar::<bool>().await?.unwrap_or(false)) }
+        let execution = self.execution();
+        async move {
+            let execution = execution?;
+            // MySQL requires unique column names in the derived table used for DISTINCT with OFFSET.
+            if execution.connection.driver() == Driver::MySql
+                && query.distinct
+                && query.offset.unwrap_or(0) > 0
+                && overlapping_stars(&query)
+            {
+                query.columns = execution.expanded_columns(&query).await?;
+            }
+            let query = execution.query(Statement::Exists(&query));
+            Ok(query.scalar::<bool>().await?.unwrap_or(false))
+        }
     }
 
     fn count(&self) -> impl Future<Output = Result<u64>> + use<> {
@@ -576,7 +588,7 @@ impl QueryRef<'_> {
                         expr = col("aggregate_value");
                     }
                 } else {
-                    if has_wildcard(&query) && (!query.joins.is_empty() || query.columns.len() > 1) {
+                    if overlapping_stars(&query) {
                         query.columns = execution.expanded_columns(&query).await?;
                     }
                     unique_output_names(&mut query.columns);
@@ -1360,6 +1372,10 @@ async fn resolve_union_columns(execution: &Execution, query: &mut Select, expr: 
     Ok(())
 }
 
+pub(super) fn overlapping_stars(query: &Select) -> bool {
+    has_wildcard(query) && (!query.joins.is_empty() || query.columns.len() > 1)
+}
+
 fn has_wildcard(query: &Select) -> bool {
     query.columns.is_empty()
         || query
@@ -1393,7 +1409,7 @@ fn resolve_output(query: &Select, column: &mut ColumnRef) {
 }
 
 /// MySQL requires distinct column names on a derived table, even for count(*).
-fn unique_output_names(columns: &mut [Selection]) {
+pub(super) fn unique_output_names(columns: &mut [Selection]) {
     let reserved: HashSet<_> = columns
         .iter()
         .filter_map(Selection::output_name)
