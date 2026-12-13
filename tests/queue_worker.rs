@@ -1177,6 +1177,19 @@ mod sqlite {
     }
 
     #[tokio::test]
+    async fn retry_pushes_a_repeated_job_id_only_once() {
+        let (_directory, url) = sqlite("retry-duplicate");
+        let app = application(url).await;
+        let id = dispatch(&app, Flaky { id: 1, failures: 9 }).await;
+        statement(&app, "UPDATE jobs SET attempts = 2").await;
+        work(&app, "").await.assert_successful();
+
+        app.command(&format!("queue:retry {id} {id}")).await.assert_successful();
+        assert_eq!(rows(&app).await.len(), 1);
+        assert!(failed(&app).await.is_empty());
+    }
+
+    #[tokio::test]
     async fn without_a_failed_jobs_table_failures_are_discarded() {
         let (_directory, url) = sqlite("queue-discard");
         drop(application(url.clone()).await);

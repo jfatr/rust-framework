@@ -1,4 +1,5 @@
 use crate::console::ConsoleInternals as _;
+use std::collections::HashSet;
 use std::time::Duration;
 
 use comfy_table::Cell;
@@ -90,9 +91,14 @@ impl Retry {
             jobs.into_iter().rev().map(Ok).collect()
         } else {
             let mut jobs = Vec::new();
+            let mut seen = HashSet::new();
             for id in &ids {
                 jobs.push(match id.parse() {
-                    Ok(parsed) => failed.find(parsed).await?.ok_or_else(|| id.clone()),
+                    Ok(parsed) => match failed.find(parsed).await? {
+                        Some(job) if seen.insert(job.id) => Ok(job),
+                        Some(_) => continue,
+                        None => Err(id.clone()),
+                    },
                     Err(_) => Err(id.clone()),
                 });
             }
