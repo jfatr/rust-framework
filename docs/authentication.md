@@ -168,7 +168,7 @@ The form declares its `password` field as `laravel::hash::Password` rather than 
 
 When the email or password is wrong, `attempt` returns a [validation](validation.md) error. The browser goes back to the form with "These credentials do not match our records." on the `email` field, and a JSON client gets a `422`. If `User` marks a field `#[auth(username)]`, the error goes on that field instead, so give the form field the same name.
 
-On success, `attempt` regenerates the session ID, stores the user in the session, and returns the user. `Redirect::intended` sends the user back to the URL they originally tried to visit before [`Authenticate`](#redirecting-guests) redirected them to login, falling back to the route you specify.
+On success, `attempt` regenerates the session ID, stores the user in the session, and returns the user. `Redirect::intended` sends the user back to the URL they originally tried to visit before [`Authenticate`](#redirecting-guests) redirected them to login, falling back to the route you specify. To use a path or URL as the fallback, call `Redirect::intended_to("/dashboard")`.
 
 Laravel hashes passwords using Bcrypt. When you raise `BCRYPT_ROUNDS`, `attempt` automatically rehashes the user's password with the new work factor on their next login, as [Hashing](hashing.md#determining-if-a-password-needs-to-be-rehashed) describes.
 

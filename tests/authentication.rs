@@ -477,6 +477,7 @@ fn configure(users: &Arc<Users>) -> ApplicationBuilder {
                     .middleware(RedirectIfAuthenticated)
                     .middleware(login_page::auth);
                 route.post("/login", login);
+                route.get("/continue", || async { Redirect::intended_to("/welcome") });
                 route.post("/throttled-login", throttled_login);
                 route.get("/dashboard", dashboard).middleware(Authenticate);
                 route.get("/billing", billing);
@@ -687,6 +688,19 @@ async fn login_attempts_are_throttled_per_login_and_ip_until_the_user_signs_in()
         .json(&credentials)
         .await
         .assert_authenticated();
+}
+
+#[tokio::test]
+async fn an_intended_url_takes_precedence_over_a_path_fallback_only_once() {
+    let (app, _) = with_taylor().await;
+    let guest = app.get("/dashboard?tab=billing").await;
+    let first = app.get("/continue").with_cookies_from(&guest).await;
+    first.assert_redirect_to("http://localhost/dashboard?tab=billing");
+
+    app.get("/continue")
+        .with_cookies_from(&first)
+        .await
+        .assert_redirect_to("/welcome");
 }
 
 #[tokio::test]

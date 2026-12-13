@@ -30,12 +30,29 @@ impl Redirect {
     where
         H: RouteHandler<T>,
     {
-        let intended =
-            Session::of(&Context::expect("Redirect::intended()")).and_then(|session| session.pull::<String>(INTENDED));
+        Self::pull_intended("Redirect::intended()").unwrap_or_else(|| Self::route(fallback, parameters))
+    }
 
-        match intended {
-            Some(url) => Self::to(url),
-            None => Self::route(fallback, parameters),
-        }
+    /// Like [`Self::intended`], with a fallback path or URL instead of a named handler.
+    ///
+    /// ```no_run
+    /// use laravel::http::Redirect;
+    ///
+    /// let redirect = Redirect::intended_to("/dashboard");
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics outside an application context.
+    #[track_caller]
+    pub fn intended_to(fallback: impl Into<String>) -> Self {
+        Self::pull_intended("Redirect::intended_to()").unwrap_or_else(|| Self::to(fallback))
+    }
+
+    #[track_caller]
+    fn pull_intended(caller: &'static str) -> Option<Self> {
+        Session::of(&Context::expect(caller))
+            .and_then(|session| session.pull::<String>(INTENDED))
+            .map(Self::to)
     }
 }
