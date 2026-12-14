@@ -1360,6 +1360,68 @@ async fn uuid_keys_custom_tables_columns_and_connections() -> laravel::Result<()
 }
 
 #[tokio::test]
+async fn model_lists_load_relations_on_each_teams_connection() -> laravel::Result<()> {
+    use laravel::model::ModelList;
+
+    let app = app();
+    app.scope(async || {
+        for name in ["app", "directory"] {
+            let connection = db::connection(name)?;
+            connection
+                .schema()
+                .create("teams", |table| {
+                    table.id();
+                    table.string("name");
+                })
+                .await?;
+            connection
+                .schema()
+                .create("projects", |table| {
+                    table.id();
+                    table.big_integer("team_id");
+                    table.string("name");
+                })
+                .await?;
+            connection
+                .table("teams")
+                .insert(db::values! { id: 1, name: name })
+                .await?;
+            connection
+                .table("projects")
+                .insert(db::values! { team_id: 1, name: name })
+                .await?;
+        }
+        db::table("projects")
+            .insert(db::values! { team_id: 1, name: "extra" })
+            .await?;
+        let local = Team::find_or_fail(1).await?;
+        let remote = Team::query().connection("directory").find_or_fail(1).await?;
+        db::table("teams").insert(db::values! { id: 2, name: "Other" }).await?;
+        let other = Team::find_or_fail(2).await?;
+        let mut teams = [local, remote, other];
+        let mut missing = teams.clone();
+
+        teams.load_count(Team::projects).await?;
+        assert_eq!(teams[0].projects.count(), 2);
+        assert_eq!(teams[1].projects.count(), 1);
+        assert_eq!(teams[2].projects.count(), 0);
+
+        let (_, sql) = statements(async || teams.load(Team::projects).await).await?;
+        assert_eq!(sql.len(), 2, "one query per connection");
+        missing.load_missing(Team::projects).await?;
+        for loaded in [&teams, &missing] {
+            assert_eq!(loaded[0].projects.len(), 2);
+            assert_eq!(loaded[1].projects.len(), 1);
+            assert_eq!(loaded[1].projects[0].name, "directory");
+            assert!(loaded[2].projects.is_empty());
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn models_write_and_relate_on_the_connection_they_were_read_from() -> laravel::Result<()> {
     let app = app();
 
