@@ -1050,6 +1050,8 @@ let posts = create!([
 .await?;
 ```
 
+Each create in a batch must use the same database connection. Laravel rejects a batch that mixes connections before inserting any rows.
+
 Both forms wrap all inserts in a single transaction so any failure rolls everything back. The returned models already have their newly created relationships hydrated in memory, so reading `post.user` above requires no extra query, and child models created alongside a parent already hold that parent in their `#[belongs_to]` or `#[morph_to]` field.
 
 <a name="building-a-create-in-steps"></a>

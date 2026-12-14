@@ -2818,7 +2818,7 @@ fn ranked(mut query: Builder, through: Expr, related_table: &str, related_key_na
         .order_by(row)
 }
 
-fn same_connection(on: &On, other: &On) -> bool {
+pub(super) fn same_connection(on: &On, other: &On) -> bool {
     match (on, other) {
         (On::Default, On::Default) => true,
         (On::Named(name), On::Named(other)) => name == other,

@@ -1377,6 +1377,46 @@ pub struct TeamProject {
 }
 
 #[tokio::test]
+async fn create_rejects_a_mixed_batch_before_writing_on_either_connection() -> laravel::Result<()> {
+    let app = app();
+    app.scope(async || {
+        for name in ["app", "directory"] {
+            db::connection(name)?
+                .schema()
+                .create("teams", |table| {
+                    table.id();
+                    table.string("name");
+                })
+                .await?;
+        }
+
+        let (error, sql) = statements(async || {
+            Ok(create!([
+                Team { name: "First" },
+                Team::query().connection("directory") { name: "Second" },
+                Team::query() {},
+            ])
+            .await
+            .unwrap_err())
+        })
+        .await?;
+        assert!(error.to_string().contains("can't span database connections"));
+        assert!(sql.is_empty(), "{sql:?}");
+        assert_eq!(Team::query().count().await?, 0);
+        assert_eq!(Team::query().connection("directory").count().await?, 0);
+
+        let teams = create!([
+            Team { name: "First" },
+            Team::query().connection("app") { name: "Second" },
+        ])
+        .await?;
+        assert_eq!(teams.len(), 2);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn model_lists_load_relations_on_each_teams_connection() -> laravel::Result<()> {
     use laravel::model::ModelList;
 

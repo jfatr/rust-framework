@@ -14,7 +14,7 @@ use super::lifecycle::{Created, Draft, fire};
 use super::loaded::Slot;
 use super::morph::{IntoMorphParent, Morph, MorphField, MorphParent, MorphSlot};
 use super::query::{__query, on};
-use super::relation::{Relation, RelationQuery};
+use super::relation::{Relation, RelationQuery, same_connection};
 use super::update::UpdateBuilder;
 use super::write::{Assignments, Columns, FillValue};
 use super::{Column, ColumnsOf, Creates, Entries, Field, Fill, ForeignKey, KeySource, Model, ModelKey, Timestamps};
@@ -674,7 +674,8 @@ pub(super) const PASS_PARENTS: &str = "create a parent first and pass it by refe
 
 /// Several creates of model `M` that run in one transaction and return the models in order.
 ///
-/// Inside an existing transaction, the creates run in a savepoint. Build one with `create!([..])`
+/// All creates must use the same connection. Inside an existing transaction, the creates run
+/// in a savepoint. Build one with `create!([..])`
 /// or a query's [`create_many`](crate::db::Builder::create_many).
 ///
 /// ```no_run
@@ -725,9 +726,18 @@ impl<M: Model> IntoFuture for CreateMany<M> {
     fn into_future(self) -> Self::IntoFuture {
         let Self { creates, quietly } = self;
         let created = async move {
-            let connection = match creates.first() {
-                Some(create) => create.connection()?,
-                None => on::<M>().connection()?,
+            let connection = match creates.as_slice() {
+                [first, rest @ ..] => {
+                    // Only writes on this connection can join the batch's transaction.
+                    if let Some(other) = rest.iter().find(|create| !same_connection(&first.on, &create.on)) {
+                        return Err(crate::error::fail(
+                            "a create batch can't span database connections. Use one batch per connection",
+                        )
+                        .at(other.location));
+                    }
+                    first.connection()?
+                }
+                [] => on::<M>().connection()?,
             };
             connection
                 .transaction(async move |_| {
