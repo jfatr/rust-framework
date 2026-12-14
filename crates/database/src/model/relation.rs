@@ -1017,8 +1017,15 @@ pub fn __load<M: Model>(models: &mut [M], relations: impl IntoEager<M>) -> BoxFu
     load_list(models, relations.__with(__query::<M>()), false)
 }
 
-/// A list assembled from several queries can contain the same key on different connections.
-/// Group references so each loader sees one connection without reordering the caller's models.
+/// A list or a nested load can combine models from several connections. Group references
+/// without changing the order of the models in the caller's list.
+pub(super) fn by_connection<'a, 'b, M: Model>(
+    models: &'a mut [&'b mut M],
+) -> impl Iterator<Item = &'a mut [&'b mut M]> {
+    models.sort_by(|a, b| a.__connection().name().cmp(&b.__connection().name()));
+    models.chunk_by_mut(|a, b| a.__connection().name() == b.__connection().name())
+}
+
 #[track_caller]
 fn load_list<M: Model>(models: &mut [M], query: Builder<M>, missing: bool) -> BoxFuture<'_, Result<()>> {
     let location = Location::caller();
@@ -1026,8 +1033,7 @@ fn load_list<M: Model>(models: &mut [M], query: Builder<M>, missing: bool) -> Bo
     let loaders = query.eager;
     Box::pin(async move {
         let mut parents: Vec<_> = models.iter_mut().collect();
-        parents.sort_by(|a, b| a.__connection().name().cmp(&b.__connection().name()));
-        for group in parents.chunk_by_mut(|a, b| a.__connection().name() == b.__connection().name()) {
+        for group in by_connection(&mut parents) {
             for loader in &loaders {
                 if missing {
                     loader.load_missing(group, location).await?;
@@ -2642,14 +2648,19 @@ where
             let nested = std::mem::take(&mut query.eager);
             let mut missing = self.lacking(parents, |field| field.loaded_mut().is_some());
             self.load_into(&mut missing, query, location).await?;
+            if nested.is_empty() {
+                return Ok(());
+            }
 
             let mut related: Vec<&mut N> = parents
                 .iter_mut()
                 .filter_map(|parent| (self.field)(parent).loaded_mut())
                 .flatten()
                 .collect();
-            for loader in &nested {
-                loader.load_missing(&mut related, location).await?;
+            for group in by_connection(&mut related) {
+                for loader in &nested {
+                    loader.load_missing(group, location).await?;
+                }
             }
 
             Ok(())

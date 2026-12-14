@@ -1359,6 +1359,23 @@ async fn uuid_keys_custom_tables_columns_and_connections() -> laravel::Result<()
     .await
 }
 
+#[model(table = "teams")]
+pub struct ProjectTeam {
+    pub id: i64,
+    pub name: String,
+    #[has_many(foreign_key = "team_id")]
+    pub projects: HasMany<TeamProject>,
+}
+
+#[model(table = "projects")]
+pub struct TeamProject {
+    pub id: i64,
+    pub team_id: i64,
+    pub name: String,
+    #[belongs_to]
+    pub team: BelongsTo<ProjectTeam>,
+}
+
 #[tokio::test]
 async fn model_lists_load_relations_on_each_teams_connection() -> laravel::Result<()> {
     use laravel::model::ModelList;
@@ -1394,27 +1411,38 @@ async fn model_lists_load_relations_on_each_teams_connection() -> laravel::Resul
         db::table("projects")
             .insert(db::values! { team_id: 1, name: "extra" })
             .await?;
-        let local = Team::find_or_fail(1).await?;
-        let remote = Team::query().connection("directory").find_or_fail(1).await?;
+        let local = ProjectTeam::find_or_fail(1).await?;
+        let remote = ProjectTeam::query().connection("directory").find_or_fail(1).await?;
         db::table("teams").insert(db::values! { id: 2, name: "Other" }).await?;
-        let other = Team::find_or_fail(2).await?;
+        let other = ProjectTeam::find_or_fail(2).await?;
         let mut teams = [local, remote, other];
         let mut missing = teams.clone();
 
-        teams.load_count(Team::projects).await?;
+        teams.load_count(ProjectTeam::projects).await?;
         assert_eq!(teams[0].projects.count(), 2);
         assert_eq!(teams[1].projects.count(), 1);
         assert_eq!(teams[2].projects.count(), 0);
 
-        let (_, sql) = statements(async || teams.load(Team::projects).await).await?;
+        let (_, sql) = statements(async || teams.load(ProjectTeam::projects).await).await?;
         assert_eq!(sql.len(), 2, "one query per connection");
-        missing.load_missing(Team::projects).await?;
+        missing.load_missing(ProjectTeam::projects).await?;
         for loaded in [&teams, &missing] {
             assert_eq!(loaded[0].projects.len(), 2);
             assert_eq!(loaded[1].projects.len(), 1);
             assert_eq!(loaded[1].projects[0].name, "directory");
             assert!(loaded[2].projects.is_empty());
         }
+
+        let team = ProjectTeam::find_or_fail(1).await?;
+        let mut copies = [team.clone(), team];
+        copies[1]
+            .load(ProjectTeam::projects.query(|q| q.connection("directory")))
+            .await?;
+        copies
+            .load_missing(ProjectTeam::projects.with(TeamProject::team))
+            .await?;
+        assert_eq!(copies[0].projects[0].team.name, "app");
+        assert_eq!(copies[1].projects[0].team.name, "directory");
 
         Ok(())
     })
