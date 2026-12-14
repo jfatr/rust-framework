@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 
-use laravel::config::database::ConnectionConfig;
+use laravel::config::database::{ConnectionConfig, Endpoint};
 use laravel::container::Inject;
 use laravel::db::{self, Condition, Value};
 use laravel::event::{Event, listener};
@@ -342,6 +342,57 @@ fn value(value: impl Into<Value<'static>>) -> Value<'static> {
 
 fn at(time: &str) -> Timestamp {
     time.parse().unwrap()
+}
+
+#[tokio::test]
+async fn destroy_checks_deleting_hooks_against_the_writer() -> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let writer = format!("sqlite://{}/writer.sqlite?mode=rwc", directory.path().display());
+    let reader = format!("sqlite://{}/reader.sqlite?mode=rwc", directory.path().display());
+    let app = configure()
+        .with_config(move |config, _| {
+            let mut primary = ConnectionConfig::new(writer.clone());
+            primary.read = Some(Endpoint::new(reader.clone()));
+            config.database.add_connection("primary", primary);
+            config.database.default = "primary".into();
+            config.database.add_connection("writer", ConnectionConfig::new(writer));
+            config.database.add_connection("reader", ConnectionConfig::new(reader));
+        })
+        .create();
+
+    app.scope(async || {
+        for (name, locked) in [("writer", true), ("reader", false)] {
+            let connection = db::connection(name)?;
+            connection
+                .schema()
+                .create("articles", |table| {
+                    table.id();
+                    table.big_integer("user_id");
+                    table.string("title");
+                    table.string("slug");
+                    table.boolean("locked");
+                    table.boolean("archived");
+                })
+                .await?;
+            connection
+                .table("articles")
+                .insert(db::values! {
+                    user_id: 1, title: "Hello", slug: "1-hello", locked: locked, archived: false
+                })
+                .await?;
+        }
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    app.scope(async || {
+        assert!(!Article::find_or_fail(1).await?.locked);
+        assert!(Article::query().use_write_connection().find_or_fail(1).await?.locked);
+        assert_eq!(Article::destroy([1]).await.unwrap_err().status(), 409);
+        assert!(Article::query().use_write_connection().find_or_fail(1).await?.locked);
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

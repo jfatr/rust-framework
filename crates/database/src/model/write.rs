@@ -574,7 +574,7 @@ pub fn __destroy<M: Model>(
     keys: impl IntoIterator<Item: Borrow<M::Key> + IntoExpr>,
 ) -> impl Future<Output = Result<u64>> + Send {
     let location = Location::caller();
-    let models = __query::<M>().find_many(keys);
+    let models = __query::<M>().use_write_connection().find_many(keys);
     async move {
         let mut deleted = 0;
         for model in models.await? {
