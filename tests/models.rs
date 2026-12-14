@@ -1771,6 +1771,48 @@ impl Hooks for Contestant {
     }
 }
 
+#[tokio::test]
+async fn find_or_create_uses_the_create_builders_connection() -> laravel::Result<()> {
+    let app = app();
+    app.scope(async || {
+        for name in ["app", "directory"] {
+            db::connection(name)?
+                .schema()
+                .create("contestants", |table| {
+                    table.id();
+                    table.string("name");
+                    table.string("email").unique();
+                })
+                .await?;
+        }
+        let email = Contestant::email.eq("shared@example.com");
+        let local = Contestant::create().name("Local").email("shared@example.com").await?;
+        let directory = Contestant::query().connection("directory");
+        let created = Contestant::first_or_create(email.clone(), directory.create().name("Remote"))
+            .found_or_created()
+            .await?;
+        assert!(created.was_created());
+        let found = Contestant::first_or_create(email.clone(), directory.create().name("Unused")).await?;
+        assert_eq!(found.name, "Remote");
+        assert!(!found.is(&local));
+
+        let updated = Contestant::update_or_create(email, directory.create().name("Updated")).await?;
+        assert!(updated.is(&found));
+        assert_eq!(local.fresh().await?.unwrap().name, "Local");
+        assert_eq!(directory.find_or_fail(found.id).await?.name, "Updated");
+
+        // The creating hook inserts the competing row on directory before this insert.
+        let winner = Contestant::first_or_create(
+            Contestant::email.eq("taylor@laravel.com"),
+            directory.create().name("Late"),
+        )
+        .await?;
+        assert_eq!(winner.name, "Winner");
+        Ok(())
+    })
+    .await
+}
+
 /// Inside a transaction, `first_or_create` loses a race with a row another connection commits
 /// between its lookup and its insert, and returns that row.
 async fn first_or_create_race(url: String) -> laravel::Result<()> {

@@ -305,6 +305,13 @@ impl<M: Model> CreateBuilder<M> {
         self
     }
 
+    /// Starts a lookup on the same connection as this create.
+    pub(super) fn lookup(&self) -> Builder<M> {
+        let mut query = __query::<M>();
+        query.on = self.on.clone();
+        query
+    }
+
     /// Returns the connection the create inserts on.
     pub(super) fn connection(&self) -> Result<Connection> {
         self.on.connection()

@@ -649,7 +649,8 @@ fn find_or_create<M: Model>(
     let create = values
         .__into_create(location)
         .with_attributes(attributes(Some(&condition)));
-    let query = __query::<M>()
+    let query = create
+        .lookup()
         .called_at(location)
         .use_write_connection()
         .filter(condition);
