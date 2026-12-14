@@ -1376,19 +1376,25 @@ pub struct TeamProject {
     pub team: BelongsTo<ProjectTeam>,
 }
 
+async fn create_team_tables() -> laravel::Result<()> {
+    for name in ["app", "directory"] {
+        db::connection(name)?
+            .schema()
+            .create("teams", |table| {
+                table.id();
+                table.string("name");
+            })
+            .await?;
+    }
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn create_rejects_a_mixed_batch_before_writing_on_either_connection() -> laravel::Result<()> {
     let app = app();
     app.scope(async || {
-        for name in ["app", "directory"] {
-            db::connection(name)?
-                .schema()
-                .create("teams", |table| {
-                    table.id();
-                    table.string("name");
-                })
-                .await?;
-        }
+        create_team_tables().await?;
 
         let (error, sql) = statements(async || {
             Ok(create!([
@@ -1400,17 +1406,44 @@ async fn create_rejects_a_mixed_batch_before_writing_on_either_connection() -> l
             .unwrap_err())
         })
         .await?;
-        assert!(error.to_string().contains("can't span database connections"));
-        assert!(sql.is_empty(), "{sql:?}");
         assert_eq!(Team::query().count().await?, 0);
         assert_eq!(Team::query().connection("directory").count().await?, 0);
+        assert!(error.to_string().contains("must join the same transaction"));
+        assert!(sql.is_empty(), "{sql:?}");
 
+        let mut direct = Team::query();
+        direct.on = db::connection("app")?.table("teams").on;
         let teams = create!([
             Team { name: "First" },
             Team::query().connection("app") { name: "Second" },
+            direct.clone() { name: "Third" },
         ])
         .await?;
-        assert_eq!(teams.len(), 2);
+        assert_eq!(teams.len(), 3);
+
+        direct.on = db::connection("app")?.outside_transaction().table("teams").on;
+        let error = create!([direct.clone() { name: "Outside" }]).await.unwrap_err();
+        assert!(error.to_string().contains("must join the same transaction"));
+        assert_eq!(Team::query().count().await?, 3);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn create_batch_keeps_the_connection_that_started_its_transaction() -> laravel::Result<()> {
+    let app = app();
+    app.scope(async || {
+        create_team_tables().await?;
+        db::connection("app")?.before_starting_transaction(|_, _| {
+            db::manager().set_default_connection("directory");
+            Ok(())
+        });
+        let result = create!([Team { name: "First" }, Team::query() {}]).await;
+        assert_eq!(db::manager().default_connection_name(), "directory");
+        assert_eq!(result.unwrap_err().to_string(), "can't create a `Team` without `name`");
+        assert_eq!(Team::query().connection("app").count().await?, 0);
+        assert_eq!(Team::query().connection("directory").count().await?, 0);
         Ok(())
     })
     .await

@@ -1050,9 +1050,11 @@ let posts = create!([
 .await?;
 ```
 
-Each create in a batch must use the same database connection. Laravel rejects a batch that mixes connections before inserting any rows.
+In both examples, Laravel chooses the transaction connection from the first top-level create. For `create!([..])`, all top-level inserts must join that transaction. Laravel rejects a batch that mixes connections before inserting any rows.
 
-Both forms wrap all inserts in a single transaction so any failure rolls everything back. The returned models already have their newly created relationships hydrated in memory, so reading `post.user` above requires no extra query, and child models created alongside a parent already hold that parent in their `#[belongs_to]` or `#[morph_to]` field.
+If an insert fails, Laravel rolls back the writes in that transaction. A related model or hook that writes on a different connection runs outside the transaction, so those writes can remain after a rollback.
+
+The returned models already have their newly created relationships hydrated in memory, so reading `post.user` above requires no extra query, and child models created alongside a parent already hold that parent in their `#[belongs_to]` or `#[morph_to]` field.
 
 <a name="building-a-create-in-steps"></a>
 ### Building a create in steps

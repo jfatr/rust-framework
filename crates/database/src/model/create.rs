@@ -14,7 +14,7 @@ use super::lifecycle::{Created, Draft, fire};
 use super::loaded::Slot;
 use super::morph::{IntoMorphParent, Morph, MorphField, MorphParent, MorphSlot};
 use super::query::{__query, on};
-use super::relation::{Relation, RelationQuery, same_connection};
+use super::relation::{Relation, RelationQuery};
 use super::update::UpdateBuilder;
 use super::write::{Assignments, Columns, FillValue};
 use super::{Column, ColumnsOf, Creates, Entries, Field, Fill, ForeignKey, KeySource, Model, ModelKey, Timestamps};
@@ -674,9 +674,12 @@ pub(super) const PASS_PARENTS: &str = "create a parent first and pass it by refe
 
 /// Several creates of model `M` that run in one transaction and return the models in order.
 ///
-/// All creates must use the same connection. Inside an existing transaction, the creates run
-/// in a savepoint. Build one with `create!([..])`
-/// or a query's [`create_many`](crate::db::Builder::create_many).
+/// The top-level creates must use the same connection and join its transaction. A handle
+/// returned by [`Connection::outside_transaction`] can't participate. Writes on other
+/// connections, such as a related model with its own connection, don't join this transaction.
+///
+/// Inside an existing transaction on that connection, the creates run in a savepoint.
+/// Build a batch with `create!([..])` or a query's [`create_many`](crate::db::Builder::create_many).
 ///
 /// ```no_run
 /// # use laravel::model::{HasMany, model};
@@ -724,21 +727,23 @@ impl<M: Model> IntoFuture for CreateMany<M> {
     type IntoFuture = BoxFuture<'static, Result<Vec<M>>>;
 
     fn into_future(self) -> Self::IntoFuture {
-        let Self { creates, quietly } = self;
+        let Self { mut creates, quietly } = self;
         let created = async move {
-            let connection = match creates.as_slice() {
-                [first, rest @ ..] => {
-                    // Only writes on this connection can join the batch's transaction.
-                    if let Some(other) = rest.iter().find(|create| !same_connection(&first.on, &create.on)) {
-                        return Err(crate::error::fail(
-                            "a create batch can't span database connections. Use one batch per connection",
-                        )
-                        .at(other.location));
-                    }
-                    first.connection()?
-                }
-                [] => on::<M>().connection()?,
+            let connection = match creates.first() {
+                Some(create) => create.connection()?,
+                None => on::<M>().connection()?,
             };
+            // Resolve every target before the first insert. A hook can change the default
+            // connection, so keep the batch on the connection that starts the transaction.
+            for create in &mut creates {
+                if !create.connection()?.can_join_transaction_of(&connection) {
+                    return Err(
+                        crate::error::fail("all top-level creates in a batch must join the same transaction")
+                            .at(create.location),
+                    );
+                }
+                create.on = On::Connection(connection.clone());
+            }
             connection
                 .transaction(async move |_| {
                     let mut created = Vec::with_capacity(creates.len());
@@ -811,7 +816,9 @@ impl<M: Model> Builder<M> {
     ///
     /// # Errors
     ///
-    /// Returns the same errors as a single create. An error rolls back every row.
+    /// Returns the same errors as a single create and rejects a connection that opts out of
+    /// transactions with [`Connection::outside_transaction`]. A failed insert rolls back the
+    /// writes in this transaction.
     #[track_caller]
     pub fn create_many<V: IntoCreate<M>>(&self, creates: impl IntoIterator<Item = V>) -> CreateMany<M> {
         __create_many(creates).through(|create| self.clone().__through(create))

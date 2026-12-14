@@ -126,7 +126,8 @@ impl<P: Model, N: Model, J: JoinItem<N>> ManyToMany<P, N, J> {
     ///
     /// # Errors
     ///
-    /// Returns the same errors as a create and [`Self::attach`]. An error rolls back every row.
+    /// Returns the same errors as a create and [`Self::attach`]. A failed insert or attach rolls
+    /// back the writes in this transaction.
     #[track_caller]
     pub fn create_many<V: IntoCreate<N>>(&self, creates: impl IntoIterator<Item = V>) -> CreateMany<N> {
         __create_many(creates).through(|create| self.attaching(create))

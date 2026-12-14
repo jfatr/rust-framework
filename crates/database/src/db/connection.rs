@@ -128,6 +128,11 @@ impl Connection {
         group.acquire(&self.entry, endpoint, state).await
     }
 
+    /// Whether queries on this handle can join a transaction started on `other`.
+    pub(crate) fn can_join_transaction_of(&self, other: &Self) -> bool {
+        !self.outside_transaction && self.entry.id == other.entry.id
+    }
+
     /// The open transaction level that this handle's queries join in the current task, if any.
     pub(super) fn joined(&self, sql: Option<&str>) -> Result<Option<Joined>> {
         if self.outside_transaction {
