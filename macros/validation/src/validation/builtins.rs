@@ -335,7 +335,7 @@ impl Arguments {
                     quote!(#rule::#ident(#resolved, #value))
                 } else {
                     let values = values.iter();
-                    quote!(#rule::#ident(#resolved, ::laravel::validation::RuleCondition::any_of([
+                    quote!(#rule::#ident(#resolved, ::laravel::validation::RuleValue::any_of([
                         #(::laravel::validation::__private::value(#values)),*
                     ])))
                 }

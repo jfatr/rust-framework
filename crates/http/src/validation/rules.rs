@@ -65,12 +65,6 @@ impl<T: Into<RuleValue>> From<T> for RuleCondition {
 }
 
 impl RuleCondition {
-    /// Match any of the given values, as in
-    /// `Rule::prohibited_unless("status", RuleCondition::any_of(["shipped", "delivered"]))`.
-    pub fn any_of(values: impl IntoIterator<Item = impl Into<RuleValue>>) -> Self {
-        Self::Any(values.into_iter().map(Into::into).collect())
-    }
-
     pub(super) fn matches(&self, actual: &super::decoded::Decoded<'_>) -> bool {
         match self {
             Self::Value(value) => actual.matches_condition(&value.0),
@@ -93,6 +87,12 @@ impl RuleCondition {
 }
 
 impl RuleValue {
+    /// Match any of the given values, as in
+    /// `Rule::prohibited_unless("status", RuleValue::any_of(["shipped", "delivered"]))`.
+    pub fn any_of(values: impl IntoIterator<Item = impl Into<RuleValue>>) -> RuleCondition {
+        RuleCondition::Any(values.into_iter().map(Into::into).collect())
+    }
+
     fn into_input(value: impl Into<Self>) -> InputValue {
         value.into().0
     }

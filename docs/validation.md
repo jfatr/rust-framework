@@ -1707,7 +1707,7 @@ Rules you add in code, for example in a [`rules` function](#adding-rules-from-th
 
 Conditional rules can compare a field with several values. For example, `required_if(status, "shipped", "delivered")` requires a value for either status. `prohibited_unless(status, "shipped", "delivered")` prohibits a value for every other status.
 
-When building rules in code, use `Rule::prohibited_unless("status", RuleCondition::any_of(["shipped", "delivered"]))` with `laravel::validation::RuleCondition`. Passing an array directly compares the field with the entire array.
+When building rules in code, use `Rule::prohibited_unless("status", RuleValue::any_of(["shipped", "delivered"]))` with `laravel::validation::RuleValue`. Passing an array directly compares the field with the entire array.
 
 The value a rule compares with must match exactly, so `required_if(country, "US")` doesn't apply when the request sends `"us"`.
 
