@@ -704,6 +704,26 @@ async fn an_intended_url_takes_precedence_over_a_path_fallback_only_once() {
 }
 
 #[tokio::test]
+async fn the_login_throttle_ignores_accents() {
+    let (app, _) = with_taylor().await;
+    app.freeze_time();
+
+    for email in ["tàylor@example.com", "TAYLÖR@example.com"] {
+        app.post("/throttled-login")
+            .json(json!({ "email": email, "password": "wrong-password" }))
+            .await
+            .assert_invalid_messages(&[("email", "These credentials do not match our records.")]);
+    }
+
+    app.post("/throttled-login")
+        .json(json!({ "email": "taylor@example.com", "password": "secret-password" }))
+        .await
+        .assert_status(422)
+        .assert_invalid_messages(&[("email", "Too many login attempts. Please try again in 30 seconds.")])
+        .assert_guest();
+}
+
+#[tokio::test]
 async fn guests_log_in_and_arrive_at_the_page_they_wanted() {
     let (app, _) = with_taylor().await;
 
