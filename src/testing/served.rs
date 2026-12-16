@@ -15,9 +15,11 @@ use crate::errors::RecordReports;
 ///
 /// reports.watch(&mut request);
 /// let response = tower::ServiceExt::oneshot(app.into_router(), request).await.unwrap();
-/// laravel::axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+/// let body = laravel::axum::body::to_bytes(response.into_body(), usize::MAX).await;
 ///
-/// assert!(reports.take().is_empty(), "the application reported an error");
+/// let reported = reports.take();
+/// assert!(reported.is_empty(), "the application reported {reported:?}");
+/// body.unwrap();
 /// # }
 /// ```
 #[derive(Clone, Debug, Default)]
@@ -31,7 +33,7 @@ impl ServedReports {
     }
 
     /// Take the errors recorded so far. A streamed body reports its failure while it's sent, so
-    /// take them after reading the response's body.
+    /// take them after reading the response's body, whether reading it succeeded or not.
     pub fn take(&self) -> Vec<Arc<Error>> {
         std::mem::take(&mut *self.0.0.lock().unwrap_or_else(PoisonError::into_inner))
     }

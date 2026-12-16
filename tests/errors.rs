@@ -1691,3 +1691,33 @@ async fn a_server_of_its_own_takes_the_errors_the_application_reports() {
 
     assert!(reports.take().is_empty(), "taking the reports clears them");
 }
+
+#[tokio::test]
+async fn a_server_of_its_own_takes_a_renderer_that_panics() {
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_DEBUG", "false")]))
+        .with_routing(|routing, _| {
+            routing.routes(no_such_page_routes);
+        })
+        .with_errors(|errors, _| {
+            errors.render(|_: &NoSuchPage, _request, _status| -> Option<&str> { panic!("the renderer failed") });
+        })
+        .create();
+    app.boot().await.unwrap();
+    let reports = laravel::testing::ServedReports::default();
+    let mut request = laravel::axum::http::Request::get("/missing")
+        .header("host", "localhost")
+        .body(laravel::axum::body::Body::empty())
+        .unwrap();
+    reports.watch(&mut request);
+
+    let response = tower::ServiceExt::oneshot(app.into_router(), request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    laravel::axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+
+    let taken = reports.take();
+    assert_eq!(taken.len(), 1, "{taken:?}");
+    assert!(taken[0].to_string().contains("the renderer failed"), "{taken:?}");
+}
